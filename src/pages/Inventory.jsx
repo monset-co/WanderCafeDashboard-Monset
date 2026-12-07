@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence } from 'motion/react'
-import { CircleAlert, CircleCheck, CircleX, ClipboardCheck, EyeOff, History, PackageMinus, PackagePlus, Pencil, Plus, Search, SlidersHorizontal } from 'lucide-react'
+import { ChevronDown, CircleAlert, CircleCheck, CircleX, ClipboardCheck, EyeOff, History, ImagePlus, Loader2, PackageMinus, PackagePlus, Pencil, Plus, Search, SlidersHorizontal, Trash2, UtensilsCrossed } from 'lucide-react'
 import { supabase } from '../lib/supabase.js'
+import { photoUrl, setPhoto, thumbOf } from '../lib/photo.js'
 import { fmtDateTime, money, moneyInput, pct } from '../lib/util.js'
-import { BTN, Badge, CARD, Chips, Empty, FIELD, Kpis, LABEL, PageHeader, Problem, Segmented, Sheet, SkeletonRows, Submit, useToast } from '../components/ui.jsx'
+import { BTN, Badge, CARD, Empty, FIELD, Kpis, LABEL, PageHeader, Problem, Segmented, Sheet, SkeletonRows, Submit, useToast } from '../components/ui.jsx'
 import { stockOf } from './Register.jsx'
 import { useAuth } from '../auth.jsx'
 
@@ -78,7 +79,13 @@ export default function Inventory() {
           <Search className="pointer-events-none absolute top-1/2 left-3.5 size-4 -translate-y-1/2 text-bean" aria-hidden="true" />
           <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search name or code" className={`${FIELD} pl-10`} />
         </label>
-        <Chips id="inv-cat" label="Category" value={cat} onChange={setCat} options={['All', ...categories].map((c) => [c, c])} />
+        <label className="relative block lg:w-56 lg:shrink-0">
+          <span className="sr-only">Category</span>
+          <select value={cat} onChange={(e) => setCat(e.target.value)} className={`${FIELD} appearance-none pr-10 text-sm font-semibold`}>
+            {['All', ...categories].map((c) => <option key={c} value={c}>{c === 'All' ? 'All categories' : c}</option>)}
+          </select>
+          <ChevronDown className="pointer-events-none absolute top-1/2 right-3.5 size-4 -translate-y-1/2 text-bean" aria-hidden="true" />
+        </label>
         <Segmented
           id="inv-view"
           className="lg:ml-auto lg:w-auto"
@@ -212,7 +219,7 @@ function Drawer({ product, tab: initial = 'stock', isManager, categories, people
       header={!create && <Segmented id="drawer-tab" className="mt-4" value={tab} onChange={setTab} options={tabs} />}
     >
       {tab === 'stock' && stocked && <StockTab key={product.stock_qty} product={product} initial={initial.split(':')[1]} onDone={() => onSaved(product.id, 'stock')} />}
-      {tab === 'details' && <DetailsTab product={product} isManager={isManager} categories={categories} onDone={(id) => onSaved(id, create ? 'stock' : 'details')} />}
+      {tab === 'details' && <DetailsTab product={product} isManager={isManager} categories={categories} onDone={(id) => onSaved(id, create ? 'stock' : 'details')} onPhoto={() => onSaved(product.id, 'details')} />}
       {tab === 'history' && product && <HistoryTab product={product} people={people} />}
     </Sheet>
   )
@@ -298,7 +305,7 @@ function StockTab({ product: p, initial = 'receive', onDone }) {
   )
 }
 
-function DetailsTab({ product: p, isManager, categories, onDone }) {
+function DetailsTab({ product: p, isManager, categories, onDone, onPhoto }) {
   const notify = useToast()
   const [f, setF] = useState({
     code: p?.code ?? '', name: p?.name ?? '', category: p?.category ?? '', kind: p?.kind ?? 'made', unit: p?.unit ?? 'pc',
@@ -330,6 +337,7 @@ function DetailsTab({ product: p, isManager, categories, onDone }) {
   return (
     <form onSubmit={save} className="space-y-4">
       {ro && <p className="rounded-lg bg-parchment/60 px-3.5 py-2.5 text-sm text-bean">Only a manager can change items and prices.</p>}
+      {p && p.kind !== 'supply' && <PhotoField product={p} canEdit={!ro} onChanged={onPhoto} />}
       <fieldset disabled={ro} className="space-y-4">
         <div role="radiogroup" aria-label="Type" className="grid gap-2">
           {[['made', 'Made to order', 'Cooked or brewed per order. Sold, not counted.'], ['good', 'Ready to sell', 'Bottled drinks, snacks. Sold and counted.'], ['supply', 'Supply', 'Beans, milk, cups. Counted, never sold.']].map(([v, t, d]) => (
@@ -375,6 +383,70 @@ function DetailsTab({ product: p, isManager, categories, onDone }) {
   )
 }
 
+// The item's photo on the website menu. Uploads as soon as one is picked, apart from Save changes.
+function PhotoField({ product: p, canEdit, onChanged }) {
+  const notify = useToast()
+  const input = useRef(null)
+  const [busy, setBusy] = useState(null) // 'upload' | 'remove'
+  const [err, setErr] = useState(null)
+  const run = async (file) => {
+    setBusy(file ? 'upload' : 'remove')
+    setErr(null)
+    try {
+      await setPhoto(p, file)
+      notify(file ? 'Photo saved. The website shows it within a minute.' : 'Photo removed')
+      onChanged()
+    } catch (e) {
+      setErr(e.message)
+    } finally {
+      setBusy(null)
+      if (input.current) input.current.value = ''
+    }
+  }
+  return (
+    <div className="rounded-lg p-3 ring-1 ring-parchment">
+      <p className={LABEL}>Website photo</p>
+      <div className="mt-2 flex items-center gap-4">
+        <div className="relative grid size-24 shrink-0 place-items-center overflow-hidden rounded-lg bg-parchment/50">
+          {p.image_path ? (
+            <a href={photoUrl(p.image_path)} target="_blank" rel="noreferrer" aria-label="Open the full photo">
+              <img src={photoUrl(thumbOf(p.image_path))} alt="" width="96" height="96" className="size-24 object-cover" />
+            </a>
+          ) : (
+            <UtensilsCrossed className="size-7 text-bean/60" aria-hidden="true" />
+          )}
+          {busy && (
+            <span className="absolute inset-0 grid place-items-center bg-paper/70">
+              <Loader2 className="size-6 animate-spin text-teal-deep" aria-label={busy === 'upload' ? 'Uploading' : 'Removing'} />
+            </span>
+          )}
+        </div>
+        <div className="min-w-0 space-y-2">
+          <p className="text-sm text-bean">
+            {p.image_path ? 'Shown on the website menu.' : 'No photo uploaded yet. The website shows its built-in photo, if it has one.'}
+          </p>
+          {canEdit && (
+            <div className="flex flex-wrap gap-2">
+              <input ref={input} type="file" accept="image/*" className="sr-only" tabIndex={-1} onChange={(e) => e.target.files[0] && run(e.target.files[0])} />
+              <button type="button" disabled={!!busy} onClick={() => input.current.click()} className={`${BTN.quiet} h-9 px-3 text-sm`}>
+                <ImagePlus className="size-4" aria-hidden="true" />
+                {p.image_path ? 'Replace' : 'Upload photo'}
+              </button>
+              {p.image_path && (
+                <button type="button" disabled={!!busy} onClick={() => run(null)} className={`${BTN.quiet} h-9 px-3 text-sm text-tomato`}>
+                  <Trash2 className="size-4" aria-hidden="true" />
+                  Remove
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+      {err && <div className="mt-3"><Problem>{err}</Problem></div>}
+    </div>
+  )
+}
+
 const FIELD_LABEL = { created: 'Created', name: 'Name', code: 'Code', category: 'Category', kind: 'Type', unit: 'Unit', unit_cost: 'Cost', selling_price: 'Price', reorder_level: 'Reorder at', is_active: 'Shown' }
 const MOVE = { purchase: 'Received', sale: 'Sold', void: 'Void returned', spoilage: 'Written off', adjustment: 'Count adjusted' }
 
@@ -389,7 +461,7 @@ function HistoryTab({ product: p, people }) {
       if (c.error || m.error) return setErr((c.error ?? m.error).message)
       setItems(
         [
-          ...c.data.map((x) => ({ at: x.changed_at, who: x.changed_by, text: x.field === 'created' ? `Created “${x.new_value}”` : `${FIELD_LABEL[x.field] ?? x.field}: ${x.old_value ?? '–'} → ${x.new_value ?? '–'}` })),
+          ...c.data.map((x) => ({ at: x.changed_at, who: x.changed_by, text: x.field === 'created' ? `Created “${x.new_value}”` : x.field === 'image_path' ? (x.new_value ? (x.old_value ? 'Photo replaced' : 'Photo added') : 'Photo removed') : `${FIELD_LABEL[x.field] ?? x.field}: ${x.old_value ?? '–'} → ${x.new_value ?? '–'}` })),
           ...m.data.map((x) => ({ at: x.occurred_at, who: x.created_by, text: `${MOVE[x.movement_type]} ${x.qty > 0 ? '+' : ''}${+Number(x.qty).toFixed(2)}${x.unit_cost != null && x.movement_type === 'purchase' ? ` at ${money(x.unit_cost)}` : ''}${x.supplier ? ` from ${x.supplier}` : ''}`, note: x.note })),
         ].sort((a, b) => b.at.localeCompare(a.at)),
       )
