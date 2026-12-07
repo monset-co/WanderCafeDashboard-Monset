@@ -119,6 +119,11 @@ create table if not exists public.products (
   created_at     timestamptz not null default now(),
   updated_at     timestamptz not null default now()
 );
+-- the menu photo in the public menu-photos bucket (thumbnail beside it as <name>-sm.<ext>); section 12
+alter table public.products add column if not exists image_path text;
+alter table public.products drop constraint if exists products_image_path_check;
+alter table public.products add constraint products_image_path_check
+  check (image_path is null or image_path ~ '^[a-z0-9-]+\.(webp|jpg)$');
 
 create or replace function public.set_updated_at()
 returns trigger language plpgsql as $$
@@ -153,7 +158,7 @@ begin
     values (new.id, 'created', new.name, auth.uid());
     return new;
   end if;
-  foreach f in array array['name', 'code', 'category', 'kind', 'unit', 'unit_cost', 'selling_price', 'reorder_level', 'is_active'] loop
+  foreach f in array array['name', 'code', 'category', 'kind', 'unit', 'unit_cost', 'selling_price', 'reorder_level', 'is_active', 'image_path'] loop
     if (to_jsonb(old) ->> f) is distinct from (to_jsonb(new) ->> f) then
       insert into public.product_changes (product_id, field, old_value, new_value, changed_by)
       values (new.id, f, to_jsonb(old) ->> f, to_jsonb(new) ->> f, auth.uid());
@@ -631,7 +636,7 @@ create policy "products update" on public.products for update to authenticated
 -- stock_qty is never written directly: it only moves through stock_movements.
 revoke insert, update, delete on public.products from anon, authenticated;
 grant insert (code, name, category, kind, unit, unit_cost, selling_price, reorder_level, is_active, sort) on public.products to authenticated;
-grant update (code, name, category, kind, unit, unit_cost, selling_price, reorder_level, is_active, sort) on public.products to authenticated;
+grant update (code, name, category, kind, unit, unit_cost, selling_price, reorder_level, is_active, sort, image_path) on public.products to authenticated;
 
 drop policy if exists "product changes read" on public.product_changes;
 create policy "product changes read" on public.product_changes for select to authenticated using (public.is_staff());
@@ -886,6 +891,8 @@ grant execute on function public.staff_list() to authenticated;
 create or replace function public.order_board()
 returns jsonb
 language plpgsql stable security definer set search_path = public as $$
+declare
+  v_mgr boolean := public.is_manager();
 begin
   if not public.is_staff() then
     raise exception 'Not authorized';
@@ -895,10 +902,21 @@ begin
       select s.id, s.sale_no, s.sold_at, s.order_type, s.order_status, s.completed_at, s.customer_name, s.note,
              coalesce(pf.full_name, case when s.source = 'web' then 'Website' end, 'Unknown') as staff_name,
              s.source, s.ready_at,
+             -- website orders only: 'to_verify' | 'paid' | 'cash', the payment method, the mode, the rider leaving
+             case when w.id is null then null
+                  when w.status = 'paid' then 'paid'
+                  when w.payment_method = 'cash' then 'cash'
+                  else 'to_verify' end as web_payment,
+             w.payment_method as web_method, w.mode as web_mode, w.dispatched_at,
+             w.ref as web_ref, w.created_at as web_placed_at,
+             -- for checking a payment: managers and admins only
+             case when v_mgr then w.total end as web_total,
+             case when v_mgr then w.proof_path end as web_proof,
              (select coalesce(jsonb_agg(jsonb_build_object('name', si.product_name, 'qty', si.qty) order by si.product_name), '[]'::jsonb)
                 from public.sale_items si where si.sale_id = s.id) as items
         from public.sales s
         left join public.profiles pf on pf.id = s.staff_id
+        left join public.orders w on w.sale_id = s.id
        where s.status = 'completed'
          and (s.ready_at is null or (s.ready_at at time zone 'Asia/Manila')::date <= (now() at time zone 'Asia/Manila')::date)
          and (s.order_status = 'preparing'
@@ -1154,6 +1172,8 @@ on conflict (code) do nothing;
 -- booking / order at checkout, then on PayMongo's "paid" webhook calls ONE function:
 --   bookings: confirm_web_booking(ref, payment_id)        -> 'confirmed' | 'conflict' | 'unchanged'
 --   orders:   record_web_order(ref, payment_id, method)   -> the POS sale id (shows on the order board)
+-- Orders paid by GCash QR, bank transfer or cash skip PayMongo: the website calls
+--   record_web_order(ref, null, method, p_verified => false, p_extra => ...) at once; the note says PAYMENT TO VERIFY.
 -- Both are safe to retry (PayMongo retries) and only the service key may call them.
 -- Website-side steps: integrations/website/README.md.
 -- ---------------------------------------------------------------------
@@ -1176,7 +1196,58 @@ create table if not exists public.orders (
 alter table public.orders add column if not exists sale_id uuid references public.sales(id);
 alter table public.orders enable row level security; -- no policies: only the service key reads or writes it
 
-create or replace function public.record_web_order(p_ref text, p_payment_id text default null, p_method text default null)
+-- Paid by hand (GCash QR, bank transfer, cash) and delivery: migrations/20261207000000_manual_payments_delivery.sql
+alter table public.orders add column if not exists payment_method    text;             -- 'gcash' | 'cash' | 'bank_transfer' (null: PayMongo)
+alter table public.orders add column if not exists proof_path        text;             -- payment-proofs/<path>, the receipt screenshot
+alter table public.orders add column if not exists proof_token       text unique;      -- the key in the website's /api/proof?t= link
+alter table public.orders add column if not exists delivery_lat      double precision; -- mode 'delivery': the guest's exact pin
+alter table public.orders add column if not exists delivery_lng      double precision;
+alter table public.orders add column if not exists delivery_address  text;             -- house, street, landmark for the rider
+alter table public.orders add column if not exists paid_at           timestamptz;      -- staff confirmed a GCash / bank payment
+alter table public.orders add column if not exists dispatched_at     timestamptz;      -- delivery: the rider has left
+-- orders.mode: 'pickup' | 'dine-in' | 'delivery'
+-- orders.status: pending -> paid (PayMongo) | to_verify -> paid (checked by hand on the order board)
+alter table public.orders drop constraint if exists orders_mode_check;
+alter table public.orders add constraint orders_mode_check check (mode in ('pickup', 'dine-in', 'delivery'));
+alter table public.orders drop constraint if exists orders_status_check;
+alter table public.orders add constraint orders_status_check
+  check (status in ('pending', 'to_verify', 'paid', 'preparing', 'ready', 'completed', 'cancelled', 'expired'));
+
+-- Receipt screenshots. Private, no policies: only the service key (the website) reads or writes them.
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('payment-proofs', 'payment-proofs', false, 5242880, array['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'])
+on conflict (id) do update set public = false, file_size_limit = excluded.file_size_limit, allowed_mime_types = excluded.allowed_mime_types;
+-- managers and admins read receipts (signed links) to check payments: migrations/20261207030000_receipt_review.sql
+drop policy if exists "Managers read payment receipts" on storage.objects;
+create policy "Managers read payment receipts" on storage.objects
+  for select to authenticated
+  using (bucket_id = 'payment-proofs' and public.is_manager());
+
+-- Menu photos (Inventory › Details): public, so the website menu can show them; only managers change them.
+-- The dashboard shrinks each photo before upload. migrations/20261207040000_menu_photos.sql
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('menu-photos', 'menu-photos', true, 1048576, array['image/webp', 'image/jpeg'])
+on conflict (id) do update set public = true, file_size_limit = excluded.file_size_limit, allowed_mime_types = excluded.allowed_mime_types;
+drop policy if exists "Managers read menu photos" on storage.objects;
+drop policy if exists "Managers add menu photos" on storage.objects;
+drop policy if exists "Managers change menu photos" on storage.objects;
+drop policy if exists "Managers remove menu photos" on storage.objects;
+create policy "Managers read menu photos" on storage.objects
+  for select to authenticated using (bucket_id = 'menu-photos' and public.is_manager());
+create policy "Managers add menu photos" on storage.objects
+  for insert to authenticated with check (bucket_id = 'menu-photos' and public.is_manager());
+create policy "Managers change menu photos" on storage.objects
+  for update to authenticated using (bucket_id = 'menu-photos' and public.is_manager())
+  with check (bucket_id = 'menu-photos' and public.is_manager());
+create policy "Managers remove menu photos" on storage.objects
+  for delete to authenticated using (bucket_id = 'menu-photos' and public.is_manager());
+
+-- New arguments: drop the old signature so PostgREST calls are never ambiguous.
+drop function if exists public.record_web_order(text, text, text);
+
+create or replace function public.record_web_order(
+  p_ref text, p_payment_id text default null, p_method text default null,
+  p_verified boolean default true, p_extra text default null)
 returns uuid
 language plpgsql security definer set search_path = public as $$
 declare
@@ -1190,6 +1261,7 @@ declare
   v_total numeric;
   v_ready timestamptz;
   v_note  text;
+  v_pay   text;
 begin
   if not public.is_service() then
     raise exception 'Not authorized';
@@ -1199,7 +1271,7 @@ begin
     raise exception 'No website order %', p_ref;
   end if;
   if o.sale_id is not null then
-    return o.sale_id; -- a webhook retry
+    return o.sale_id; -- a retry
   end if;
 
   -- Website lines carry the POS product code (plus paid extras' codes). Anything unknown goes in the note.
@@ -1217,28 +1289,40 @@ begin
     raise exception 'Website order % has no items the POS knows (add product codes to the website menu)', p_ref;
   end if;
 
+  v_pay := case p_method when 'gcash' then 'gcash' when 'paymaya' then 'maya' when 'maya' then 'maya' when 'card' then 'card'
+                         when 'cash' then 'cash' when 'bank_transfer' then 'bank_transfer' else 'other' end;
   v_ready := (o.ready_date + o.ready_time::time) at time zone 'Asia/Manila';
   v_note := concat_ws(' · ',
+    case
+      when p_verified then null
+      when v_pay = 'cash' then 'CASH ' || case o.mode when 'delivery' then 'ON DELIVERY' when 'dine-in' then 'AT THE TABLE' else 'ON PICKUP' end
+      else 'PAYMENT TO VERIFY (' || case v_pay when 'gcash' then 'GCash' when 'bank_transfer' then 'bank transfer' else v_pay end || ')'
+    end,
     'Website ' || o.ref,
-    'Ready ' || to_char(v_ready at time zone 'Asia/Manila', 'Dy Mon FMDD, FMHH12:MI AM'),
+    case o.mode when 'delivery' then 'Deliver ' else 'Ready ' end || to_char(v_ready at time zone 'Asia/Manila', 'Dy Mon FMDD, FMHH12:MI AM'),
     o.phone,
     nullif(o.notes, ''),
+    nullif(p_extra, ''),
     case when cardinality(v_miss) > 0 then 'NOT ON THE POS MENU: ' || array_to_string(v_miss, ', ') end);
 
   -- Same path as the register (prices, stock, sale items), keyed so a retry never doubles it.
   v_sale := public.record_sale(v_items, 'other', 0, null, o.name, v_note, md5(o.ref)::uuid, null,
-                               case when o.mode = 'dine-in' then 'dine_in' else 'take_out' end);
+                               case o.mode when 'dine-in' then 'dine_in' when 'delivery' then 'delivery' else 'take_out' end);
   select total into v_total from public.sales where id = v_sale;
   if round(v_total * 100) <> o.total then
-    v_note := v_note || format(' · PAID ONLINE P%s, POS PRICE P%s', to_char(o.total / 100.0, 'FM999990.00'), to_char(v_total, 'FM999990.00'));
+    v_note := v_note || format(' · %s P%s, POS PRICE P%s', case when p_verified then 'PAID ONLINE' else 'WEBSITE TOTAL' end,
+                               to_char(o.total / 100.0, 'FM999990.00'), to_char(v_total, 'FM999990.00'));
   end if;
   update public.sales
      set source = 'web', web_ref = o.ref, ready_at = v_ready, note = v_note,
-         payment_method = case p_method when 'gcash' then 'gcash' when 'paymaya' then 'maya' when 'maya' then 'maya' when 'card' then 'card' else 'other' end,
+         payment_method = v_pay,
          payment_ref = p_payment_id,
          order_status = 'preparing', completed_at = null -- someone hands it over, even if it's all bottled
    where id = v_sale;
-  update public.orders set status = 'paid', payment_id = coalesce(p_payment_id, payment_id), sale_id = v_sale where id = o.id;
+  update public.orders
+     set status = case when p_verified then 'paid' else 'to_verify' end,
+         payment_id = coalesce(p_payment_id, payment_id), sale_id = v_sale
+   where id = o.id;
   return v_sale;
 end $$;
 
@@ -1259,8 +1343,56 @@ exception when exclusion_violation then
   return 'conflict';
 end $$;
 
-revoke all on function public.record_web_order(text, text, text), public.confirm_web_booking(text, text) from public, anon, authenticated;
-grant execute on function public.record_web_order(text, text, text), public.confirm_web_booking(text, text) to service_role;
+-- A GCash / bank payment checked against the guest's receipt: the order is paid. Managers and admins. Safe to repeat.
+create or replace function public.verify_web_payment(p_sale_id uuid)
+returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  o public.orders%rowtype;
+begin
+  if not public.is_manager() then
+    raise exception 'Only the owner or a manager can confirm a payment';
+  end if;
+  select * into o from public.orders where sale_id = p_sale_id for update;
+  if not found then
+    raise exception 'That is not a website order';
+  end if;
+  if o.status = 'paid' then
+    return;
+  end if;
+  update public.orders set status = 'paid', paid_at = now() where id = o.id;
+  update public.sales
+     set note = regexp_replace(note, '^PAYMENT TO VERIFY \(([^)]*)\)', 'PAID (\1, verified)')
+   where id = p_sale_id;
+end $$;
+
+-- Delivery orders: the rider has left (p_out true), or not yet after all (false). Anyone on shift.
+create or replace function public.set_web_dispatched(p_sale_id uuid, p_out boolean)
+returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_staff() then
+    raise exception 'Not authorized';
+  end if;
+  update public.orders
+     set dispatched_at = case when p_out then coalesce(dispatched_at, now()) end
+   where sale_id = p_sale_id and mode = 'delivery';
+  if not found then
+    raise exception 'That is not a website delivery order';
+  end if;
+end $$;
+
+revoke all on function public.verify_web_payment(uuid), public.set_web_dispatched(uuid, boolean) from public, anon;
+grant execute on function public.verify_web_payment(uuid), public.set_web_dispatched(uuid, boolean) to authenticated;
+
+-- The website's service key (Data API): this project doesn't auto-grant tables to API roles.
+-- migrations/20261207010000_website_service_grants.sql
+grant usage on schema public to service_role;
+grant select on public.products, public.sales, public.rooms to service_role;
+grant select, insert, update on public.orders, public.bookings to service_role;
+
+revoke all on function public.record_web_order(text, text, text, boolean, text), public.confirm_web_booking(text, text) from public, anon, authenticated;
+grant execute on function public.record_web_order(text, text, text, boolean, text), public.confirm_web_booking(text, text) to service_role;
 
 notify pgrst, 'reload schema';
 

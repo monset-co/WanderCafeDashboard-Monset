@@ -16,7 +16,10 @@ Only the service key can call `record_web_order` and `confirm_web_booking`. Sign
 ## Adding or changing menu items
 
 1. Add the product in Inventory (kind *made*, its price).
-2. In the website repo, add the item to `src/data/menu.js` with the same `code`, plus a photo in `public/food/`. Then deploy the website.
+2. In the website repo, add the item to `src/data/menu.js` with the same `code`. Then deploy the website.
+3. Add its photo in Inventory › the item › Details › **Website photo**. The dashboard shrinks it before upload (≤ 800 px plus a 256 px thumbnail), and the website shows it within about a minute. Replace or remove it there any time; changes show in the item's History.
+
+**Photos.** An uploaded photo wins over the item's built-in photo (`img` in `menu.js`, `public/food/`). The website serves uploaded photos from its own domain at `/api/photo`, cached for a year in the browser and at Cloudflare's edge (each upload gets a new file name, so caching never shows a stale photo). Menu cards and the cart load the 256 px thumbnail, about 12 KB each. Only the item details load the full photo. Needs `migrations/20261207040000_menu_photos.sql`.
 
 Choices that are their own products carry their own `code` on the website: each ulam is FP01–FP07, and the Crispy Pata group meal is NW03. Paid add-ons carry `extra` (AD01, AD02). Free choices, like Spicy/Mild, ride along in the kitchen note.
 

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
-import { Check, Clock, NotebookPen, RotateCcw, UserRound } from 'lucide-react'
+import { BadgeCheck, Bike, Check, Clock, ExternalLink, Hourglass, NotebookPen, ReceiptText, RotateCcw, UserRound, Wallet } from 'lucide-react'
 import { Link } from 'react-router'
 import { LatestUpdate } from '../components/LatestUpdate.jsx'
 import { supabase } from '../lib/supabase.js'
-import { ORDER_TYPE, ORDER_TYPES, receiptNo } from '../lib/util.js'
-import { BTN, CARD, Chips, PageHeader, Problem, useToast } from '../components/ui.jsx'
+import { cents, ORDER_TYPE, ORDER_TYPES, receiptNo } from '../lib/util.js'
+import { useAuth } from '../auth.jsx'
+import { BTN, CARD, Chips, PageHeader, Problem, Sheet, useToast } from '../components/ui.jsx'
 import { TYPE_ICON } from './Register.jsx'
 
 const time = (t) => new Date(t).toLocaleTimeString('en-PH', { timeZone: 'Asia/Manila', hour: 'numeric', minute: '2-digit' })
@@ -16,6 +17,8 @@ const wait = (m) => (m >= 25 ? ['bg-tomato/10 text-tomato', `${m} min`] : m >= 1
 // The kitchen and counter's board: every order rung up today, preparing until someone taps Done.
 export default function Orders() {
   const notify = useToast()
+  const { isManager } = useAuth()
+  const [checking, setChecking] = useState(null) // the website order whose receipt is open
   const [orders, setOrders] = useState(null)
   const [error, setError] = useState(null)
   const [type, setType] = useState('all')
@@ -53,6 +56,24 @@ export default function Orders() {
     if (status === 'completed') notify(`${receiptNo(o.sale_no)} done`, { undo: () => setStatus(o, 'preparing') })
   }
 
+  // Website orders: confirm a GCash / bank payment, mark a delivery as out with the rider.
+  // Same optimistic pattern; the guest's tracking page on the website follows these.
+  const webAction = async (o, patch, rpc, args, done) => {
+    setOrders((os) => os.map((x) => (x.id === o.id ? { ...x, ...patch } : x)))
+    saving.current++
+    const { error } = await supabase.rpc(rpc, args)
+    saving.current--
+    if (error) {
+      notify(error.message, { tone: 'bad' })
+      return load()
+    }
+    if (done) notify(done)
+    load() // picks up the updated note
+  }
+  const verifyPayment = (o) => webAction(o, { web_payment: 'paid' }, 'verify_web_payment', { p_sale_id: o.id }, `${receiptNo(o.sale_no)} payment confirmed`)
+  const setDispatched = (o, out) =>
+    webAction(o, { dispatched_at: out ? new Date().toISOString() : null }, 'set_web_dispatched', { p_sale_id: o.id, p_out: out }, out ? `${receiptNo(o.sale_no)} out for delivery` : null)
+
   const list = (orders ?? []).filter((o) => type === 'all' || o.order_type === type)
   const preparing = list.filter((o) => o.order_status === 'preparing').sort((a, b) => a.sold_at.localeCompare(b.sold_at))
   const done = list.filter((o) => o.order_status === 'completed').sort((a, b) => (b.completed_at ?? '').localeCompare(a.completed_at ?? ''))
@@ -82,7 +103,9 @@ export default function Orders() {
           )}
           <motion.ul layout className="grid gap-3 sm:grid-cols-2">
             <AnimatePresence mode="popLayout" initial={false}>
-              {preparing.map((o) => <OrderCard key={o.id} o={o} onDone={() => setStatus(o, 'completed')} />)}
+              {preparing.map((o) => (
+                <OrderCard key={o.id} o={o} canVerify={isManager} onDone={() => setStatus(o, 'completed')} onCheck={() => setChecking(o)} onDispatch={(out) => setDispatched(o, out)} />
+              ))}
             </AnimatePresence>
           </motion.ul>
         </section>
@@ -99,6 +122,15 @@ export default function Orders() {
           </motion.ul>
         </section>
       </div>
+      <AnimatePresence>
+        {checking && (
+          <ReceiptSheet
+            o={checking}
+            onClose={() => setChecking(null)}
+            onConfirm={() => (verifyPayment(checking), setChecking(null))}
+          />
+        )}
+      </AnimatePresence>
     </main>
   )
 }
@@ -115,7 +147,53 @@ function TypeTag({ type }) {
   )
 }
 
-function OrderCard({ o, onDone }) {
+const METHOD = { gcash: 'GCash', bank_transfer: 'Bank transfer', cash: 'Cash' }
+const CASH_WHEN = { delivery: 'on delivery', pickup: 'on pickup', 'dine-in': 'at the table' }
+
+// Website orders: how it's paid, and (delivery) whether the rider has left
+function WebStatus({ o, canVerify, onCheck, onDispatch }) {
+  if (!o.web_payment) return null
+  const delivery = o.web_mode === 'delivery'
+  return (
+    <div className="mt-3 space-y-2">
+      {o.web_payment === 'to_verify' ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg bg-honey/10 px-3 py-2">
+          <span className="inline-flex flex-1 items-center gap-1.5 text-sm font-bold text-honey">
+            <Wallet className="size-4" aria-hidden="true" /> {METHOD[o.web_method] ?? 'Payment'} to verify
+          </span>
+          {canVerify ? (
+            <button type="button" onClick={onCheck} className={`${BTN.quiet} h-9 text-sm`}>
+              <ReceiptText className="size-4 text-teal-deep" aria-hidden="true" /> Check receipt
+            </button>
+          ) : (
+            <span className="inline-flex items-center gap-1 text-xs font-semibold text-honey/90">
+              <Hourglass className="size-3.5" aria-hidden="true" /> Owner confirms
+            </span>
+          )}
+        </div>
+      ) : (
+        <p className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold ${o.web_payment === 'paid' ? 'bg-leaf/12 text-leaf' : 'bg-parchment/70 text-bean'}`}>
+          <Wallet className="size-3.5" aria-hidden="true" />
+          {o.web_payment === 'paid' ? `Paid · ${METHOD[o.web_method] ?? 'online'}` : `Cash ${CASH_WHEN[o.web_mode] ?? ''}`}
+        </p>
+      )}
+      {delivery && (
+        o.dispatched_at ? (
+          <div className="flex items-center gap-2 rounded-lg bg-teal/10 px-3 py-2 text-sm font-bold text-teal-deep">
+            <Bike className="size-4" aria-hidden="true" /> <span className="flex-1">Out for delivery since {time(o.dispatched_at)}</span>
+            <button type="button" onClick={() => onDispatch(false)} className="text-xs font-semibold text-bean underline underline-offset-2 hover:text-espresso">Undo</button>
+          </div>
+        ) : (
+          <button type="button" onClick={() => onDispatch(true)} className={`${BTN.quiet} h-10 w-full text-sm`}>
+            <Bike className="size-4" aria-hidden="true" /> Out for delivery
+          </button>
+        )
+      )}
+    </div>
+  )
+}
+
+function OrderCard({ o, canVerify, onDone, onCheck, onDispatch }) {
   const m = mins(o.sold_at)
   const [tone, label] = wait(m)
   const fresh = m < 1
@@ -158,6 +236,7 @@ function OrderCard({ o, onDone }) {
           <NotebookPen className="mt-0.5 size-4 shrink-0" aria-hidden="true" /> {o.note}
         </p>
       )}
+      <WebStatus o={o} canVerify={canVerify} onCheck={onCheck} onDispatch={onDispatch} />
       <button type="button" onClick={onDone} className={`${BTN.primary} mt-4 h-12 w-full text-base`}>
         <Check className="size-5" aria-hidden="true" /> Done
       </button>
@@ -188,5 +267,78 @@ function DoneCard({ o, onUndo }) {
         <RotateCcw className="size-4" aria-hidden="true" />
       </button>
     </motion.li>
+  )
+}
+
+// The owner's check before confirming a GCash / bank payment: the guest's receipt screenshot next to what
+// the order should come to. Opens the private receipt with a 5-minute signed link (managers and admins only).
+function ReceiptSheet({ o, onClose, onConfirm }) {
+  const [url, setUrl] = useState(null)
+  const [problem, setProblem] = useState(null)
+  useEffect(() => {
+    if (!o.web_proof) return setProblem('This order has no receipt attached.')
+    let alive = true
+    supabase.storage.from('payment-proofs').createSignedUrl(o.web_proof, 300).then(({ data, error }) => {
+      if (!alive) return
+      if (error || !data?.signedUrl) setProblem(`Couldn't open the receipt. ${error?.message ?? ''}`)
+      else setUrl(data.signedUrl)
+    })
+    return () => { alive = false }
+  }, [o.web_proof])
+
+  const method = METHOD[o.web_method] ?? 'Payment'
+  return (
+    <Sheet
+      title="Check the receipt"
+      subtitle={`${receiptNo(o.sale_no)} · ${o.customer_name ?? 'Website order'} · ${method}`}
+      onClose={onClose}
+      wide
+      footer={
+        <div className="flex flex-col gap-2 sm:flex-row-reverse">
+          <button type="button" onClick={onConfirm} disabled={!url} className={`${BTN.primary} h-12 flex-1 text-base`}>
+            <BadgeCheck className="size-5" aria-hidden="true" /> Payment received, confirm
+          </button>
+          <button type="button" onClick={onClose} className={`${BTN.quiet} h-12`}>Not yet</button>
+        </div>
+      }
+    >
+      <dl className="grid grid-cols-2 gap-3 rounded-xl bg-paper p-4 ring-1 ring-parchment">
+        <div className="col-span-2">
+          <dt className="text-xs font-semibold tracking-wide text-bean uppercase">Amount the guest should have sent</dt>
+          <dd className="tabular mt-0.5 font-display text-4xl font-semibold text-teal-deep">{o.web_total != null ? cents(o.web_total) : '—'}</dd>
+        </div>
+        <div>
+          <dt className="text-xs font-semibold tracking-wide text-bean uppercase">Method</dt>
+          <dd className="font-semibold">{method}</dd>
+        </div>
+        <div>
+          <dt className="text-xs font-semibold tracking-wide text-bean uppercase">Ordered</dt>
+          <dd className="font-semibold">{o.web_placed_at ? time(o.web_placed_at) : '—'}</dd>
+        </div>
+        <div className="col-span-2">
+          <dt className="text-xs font-semibold tracking-wide text-bean uppercase">Website reference</dt>
+          <dd className="font-mono text-sm font-semibold">{o.web_ref}</dd>
+        </div>
+      </dl>
+      <p className="mt-4 text-sm text-bean">
+        Match the <b className="text-espresso">amount</b>, the <b className="text-espresso">date and time</b>, and the <b className="text-espresso">reference number</b> on the receipt against your {method === 'GCash' ? 'GCash app' : 'bank app'} before confirming. The guest's tracking page updates as soon as you confirm.
+      </p>
+      <div className="mt-4 overflow-hidden rounded-xl bg-roast/5 ring-1 ring-parchment">
+        {problem ? (
+          <p className="p-6 text-center text-sm font-semibold text-tomato">{problem}</p>
+        ) : url ? (
+          <a href={url} target="_blank" rel="noreferrer" title="Open full size">
+            <img src={url} alt={`Receipt for ${o.web_ref}`} className="mx-auto max-h-[70vh] w-auto" />
+          </a>
+        ) : (
+          <div className="skeleton h-96" aria-label="Loading the receipt" />
+        )}
+      </div>
+      {url && (
+        <a href={url} target="_blank" rel="noreferrer" className="mt-2 inline-flex items-center gap-1.5 text-sm font-semibold text-teal-deep underline underline-offset-2">
+          <ExternalLink className="size-4" aria-hidden="true" /> Open full size
+        </a>
+      )}
+    </Sheet>
   )
 }
