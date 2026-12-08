@@ -1162,7 +1162,11 @@ insert into public.products (code, name, category, kind, selling_price, sort) va
   ('NW02', 'Crispy Pata (ala carte)',    'What''s New',      'made', 665, 2),
   ('NW03', 'Crispy Pata Group Meal',     'What''s New',      'made', 799, 3),
   ('NW04', 'Vietnamese Salad',           'What''s New',      'made', 249, 4),
-  ('NW05', 'Crispy Lumpia',              'What''s New',      'made', 129, 5)
+  ('NW05', 'Crispy Lumpia',              'What''s New',      'made', 129, 5),
+  -- delivery fees by distance (the website's DELIVERY.tiers): see migration 20261209000000_delivery_fees.sql
+  ('DL01', 'Delivery fee (up to 1 km)',  'Delivery',         'made',  40, 1),
+  ('DL02', 'Delivery fee (1–3 km)',      'Delivery',         'made',  55, 2),
+  ('DL03', 'Delivery fee (town proper)', 'Delivery',         'made',  80, 3)
 on conflict (code) do nothing;
 
 -- ---------------------------------------------------------------------
