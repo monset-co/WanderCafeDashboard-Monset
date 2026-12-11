@@ -3,7 +3,7 @@
 // `admin` is a service-role Supabase client; `token` is the caller's access token. Returns { status, json }.
 
 const fail = (status, error) => ({ status, json: { error } })
-export const ROLES = ['staff', 'manager', 'admin']
+const ROLES = ['staff', 'manager', 'admin']
 
 export async function handleStaff(admin, token, body = {}) {
   if (!token) return fail(401, 'Sign in again.')

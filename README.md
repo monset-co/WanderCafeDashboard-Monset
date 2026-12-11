@@ -50,7 +50,7 @@ Adding logins and resetting passwords need the server function, so they only wor
 
 ## Deploy on Cloudflare (Workers, connected to GitHub)
 
-`wrangler.jsonc` is the whole setup: the built app is served from `dist/` (any page path falls back to the app), and `worker/index.js` runs the one server route, `POST /api/staff`. Every push to `main` deploys.
+`wrangler.jsonc` is the whole setup: the built app is served from `dist/` (any page path falls back to the app), and `worker/index.js` runs the server routes, `POST /api/staff` (logins) and `POST /api/notify` (push notifications). Every push to `main` deploys.
 
 1. Workers & Pages › the `wandercafedashboard-monset` Worker › Settings › Build: build command `npm run build`, deploy command `npx wrangler deploy`.
 2. Settings › Build › **Variables and secrets** (read while building, so the app knows its Supabase):
