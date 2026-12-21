@@ -180,6 +180,13 @@ await fails(S, `insert into shifts (staff_id, shift_date, start_time, end_time) 
 assert.equal((await as(S, `select * from shifts where shift_date = '2030-02-02'`)).length, 2); ok('staff can read the whole schedule')
 await as(M, `delete from shifts where shift_date = '2030-02-02' and start_time = '15:00'`)
 assert.equal((await one(`select count(*)::int c from shifts`)).c, 1); ok('managers remove shifts')
+const crew = (await as(M, `insert into crew (full_name) values ('Ana Cruz') returning id`))[0].id
+await as(M, `insert into shifts (crew_id, shift_date, start_time, end_time) values ($1, '2030-02-05', '07:00', '15:00')`, [crew]); ok('managers schedule a name-only crew member')
+await fails(M, `insert into shifts (crew_id, shift_date, start_time, end_time) values ($1, '2030-02-05', '10:00', '12:00')`, /shifts_no_overlap/, [crew]); ok('crew shifts cannot overlap either')
+await fails(M, `insert into shifts (staff_id, crew_id, shift_date, start_time, end_time) values ($1, $2, '2030-02-06', '07:00', '15:00')`, /shifts_one_person/, [S, crew]); ok('a shift is for exactly one person')
+await fails(S, `insert into crew (full_name) values ('Sneaky')`, /row-level security/); ok('staff cannot add crew names')
+await as(M, `delete from crew where id = $1`, [crew])
+assert.equal((await one(`select count(*)::int c from shifts`)).c, 1); ok('removing a crew name removes their shifts')
 
 // ---- updates and push subscriptions ----
 await as(A, `insert into announcements (title, body) values ('New menu Monday', 'Pho is back.')`)

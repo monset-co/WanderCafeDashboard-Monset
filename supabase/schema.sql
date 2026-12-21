@@ -955,11 +955,25 @@ grant execute on function public.set_order_status(uuid, text) to authenticated;
 
 -- ---------------------------------------------------------------------
 -- 8c. STAFF SCHEDULE. Everyone sees the roster; managers make it.
--- One person can't be on two overlapping shifts.
+-- One person can't be on two overlapping shifts. A shift belongs to a
+-- login account (staff_id) or to a name-only crew member (crew_id).
 -- ---------------------------------------------------------------------
+create table if not exists public.crew (
+  id          uuid primary key default gen_random_uuid(),
+  full_name   text not null check (length(trim(full_name)) between 1 and 80),
+  created_at  timestamptz not null default now()
+);
+alter table public.crew enable row level security;
+drop policy if exists "crew read" on public.crew;
+drop policy if exists "crew write" on public.crew;
+create policy "crew read" on public.crew for select to authenticated using (public.is_staff());
+create policy "crew write" on public.crew for all to authenticated using (public.is_manager()) with check (public.is_manager());
+grant select, insert, update, delete on public.crew to authenticated;
+
 create table if not exists public.shifts (
   id          uuid primary key default gen_random_uuid(),
-  staff_id    uuid not null references public.profiles(id) on delete cascade,
+  staff_id    uuid references public.profiles(id) on delete cascade,
+  crew_id     uuid references public.crew(id) on delete cascade,
   shift_date  date not null,
   start_time  time not null,
   end_time    time not null,
@@ -967,11 +981,17 @@ create table if not exists public.shifts (
   note        text not null default '' check (length(note) <= 300),
   created_by  uuid references auth.users(id) default auth.uid(),
   created_at  timestamptz not null default now(),
-  constraint shifts_times check (end_time > start_time),
-  constraint shifts_no_overlap exclude using gist (
-    staff_id with =,
-    tsrange(shift_date + start_time, shift_date + end_time) with &&
-  )
+  constraint shifts_times check (end_time > start_time)
+);
+-- Upgrade older installs: staff_id optional, crew_id added, one of the two set.
+alter table public.shifts alter column staff_id drop not null;
+alter table public.shifts add column if not exists crew_id uuid references public.crew(id) on delete cascade;
+alter table public.shifts drop constraint if exists shifts_one_person;
+alter table public.shifts add constraint shifts_one_person check (num_nonnulls(staff_id, crew_id) = 1);
+alter table public.shifts drop constraint if exists shifts_no_overlap;
+alter table public.shifts add constraint shifts_no_overlap exclude using gist (
+  coalesce(staff_id, crew_id) with =,
+  tsrange(shift_date + start_time, shift_date + end_time) with &&
 );
 create index if not exists shifts_date_idx on public.shifts (shift_date);
 

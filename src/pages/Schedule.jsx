@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { AnimatePresence } from 'motion/react'
-import { ChevronLeft, ChevronRight, Copy, Plus, Trash2 } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Copy, Plus, Trash2, UserPlus, X } from 'lucide-react'
 import { supabase } from '../lib/supabase.js'
 import { addDays, fmtDay, manilaToday, plural } from '../lib/util.js'
 import { BTN, CARD, FIELD, LABEL, PageHeader, Problem, Sheet, SkeletonRows, Submit, useToast } from '../components/ui.jsx'
@@ -13,6 +13,7 @@ const clock = (t) => {
   const [h, m] = t.split(':').map(Number)
   return `${h % 12 || 12}${m ? ':' + String(m).padStart(2, '0') : ''}${h < 12 ? 'a' : 'p'}`
 }
+const who = (s) => s.staff_id ?? s.crew_id
 const hours = (s) => {
   const toMin = (t) => +t.slice(0, 2) * 60 + +t.slice(3, 5)
   return (toMin(s.end_time) - toMin(s.start_time)) / 60
@@ -28,16 +29,18 @@ export default function Schedule() {
   const [error, setError] = useState(null)
   const [edit, setEdit] = useState(null) // a shift, or { staff_id, shift_date } for a new one
   const [copying, setCopying] = useState(false)
+  const [adding, setAdding] = useState(false)
   const days = useMemo(() => Array.from({ length: 7 }, (_, i) => addDays(week, i)), [week])
 
   const load = useCallback(async () => {
-    const [p, s] = await Promise.all([
-      supabase.from('profiles').select('id, full_name, role').neq('role', 'inactive').order('full_name'),
+    const [p, c, s] = await Promise.all([
+      supabase.from('profiles').select('id, full_name, role').neq('role', 'inactive'),
+      supabase.from('crew').select('id, full_name'),
       supabase.from('shifts').select('*').gte('shift_date', week).lte('shift_date', addDays(week, 6)).order('start_time'),
     ])
-    if (p.error || s.error) return setError((p.error ?? s.error).message)
+    if (p.error || c.error || s.error) return setError((p.error ?? c.error ?? s.error).message)
     setError(null)
-    setPeople(p.data)
+    setPeople([...p.data, ...c.data.map((x) => ({ ...x, crew: true }))].sort((a, b) => a.full_name.localeCompare(b.full_name)))
     setShifts(s.data)
   }, [week])
   useEffect(() => {
@@ -48,7 +51,7 @@ export default function Schedule() {
   // Copy last week's shifts into this week. Anything that would overlap an existing shift is skipped.
   const copyLastWeek = async () => {
     setCopying(true)
-    const { data, error } = await supabase.from('shifts').select('staff_id, shift_date, start_time, end_time, station, note').gte('shift_date', addDays(week, -7)).lte('shift_date', addDays(week, -1))
+    const { data, error } = await supabase.from('shifts').select('staff_id, crew_id, shift_date, start_time, end_time, station, note').gte('shift_date', addDays(week, -7)).lte('shift_date', addDays(week, -1))
     if (error) return setCopying(false), notify(error.message, { tone: 'bad' })
     // One insert each, so a shift that overlaps is skipped without failing the rest.
     const results = await Promise.all(data.map((s) => supabase.from('shifts').insert({ ...s, shift_date: addDays(s.shift_date, 7) })))
@@ -58,9 +61,18 @@ export default function Schedule() {
     notify(data.length ? `Copied ${made} of ${data.length} shifts from last week${made < data.length ? ' (the rest overlapped)' : ''}` : 'Last week has no shifts to copy', { tone: data.length ? 'ok' : 'bad' })
   }
 
+  // Name-only crew have no login. Removing one also removes their shifts.
+  const removeCrew = async (p) => {
+    if (!confirm(`Remove ${p.full_name} and all their shifts?`)) return
+    const { error } = await supabase.from('crew').delete().eq('id', p.id)
+    if (error) return notify(error.message, { tone: 'bad' })
+    load()
+    notify(`${p.full_name} removed`)
+  }
+
   const byCell = new Map()
-  for (const s of shifts ?? []) byCell.set(s.staff_id + s.shift_date, [...(byCell.get(s.staff_id + s.shift_date) ?? []), s])
-  const weekHours = (id) => (shifts ?? []).filter((s) => s.staff_id === id).reduce((h, s) => h + hours(s), 0)
+  for (const s of shifts ?? []) byCell.set(who(s) + s.shift_date, [...(byCell.get(who(s) + s.shift_date) ?? []), s])
+  const weekHours = (id) => (shifts ?? []).filter((s) => who(s) === id).reduce((h, s) => h + hours(s), 0)
   const onToday = (shifts ?? []).filter((s) => s.shift_date === t).length
   const range = `${fmtDay(days[0], { month: 'short', day: 'numeric' })} – ${fmtDay(days[6], { month: 'short', day: 'numeric', year: 'numeric' })}`
 
@@ -69,6 +81,9 @@ export default function Schedule() {
       <PageHeader title="Schedule" sub={isManager ? 'Tap a day to add a shift, or a shift to change it.' : 'Who’s working this week. Your row is highlighted.'}>
         {isManager && (
           <>
+            <button type="button" onClick={() => setAdding(true)} className={BTN.quiet}>
+              <UserPlus className="size-4" aria-hidden="true" /> Add name
+            </button>
             <button type="button" onClick={copyLastWeek} disabled={copying || !shifts} className={BTN.quiet}>
               <Copy className="size-4" aria-hidden="true" /> {copying ? 'Copying…' : 'Copy last week'}
             </button>
@@ -109,7 +124,13 @@ export default function Schedule() {
                 return (
                   <tr key={p.id} className={me ? 'bg-tiffany/12' : ''}>
                     <th scope="row" className="px-4 py-3 text-left align-top">
-                      <span className="block truncate font-bold">{p.full_name}{me && <span className="ml-1 text-xs font-semibold text-bean">(you)</span>}</span>
+                      <span className="flex items-center gap-1">
+                        <span className="truncate font-bold">{p.full_name}</span>
+                        {me && <span className="text-xs font-semibold text-bean">(you)</span>}
+                        {p.crew && isManager && (
+                          <button type="button" onClick={() => removeCrew(p)} aria-label={`Remove ${p.full_name}`} title="Remove (no login)" className="press grid size-6 shrink-0 place-items-center rounded text-bean hover:bg-tomato/10 hover:text-tomato"><X className="size-3.5" aria-hidden="true" /></button>
+                        )}
+                      </span>
                       <span className="tabular text-xs font-semibold text-bean">{weekHours(p.id) ? `${+weekHours(p.id).toFixed(1)} h this week` : 'No shifts'}</span>
                     </th>
                     {days.map((d) => {
@@ -131,7 +152,7 @@ export default function Schedule() {
                               )
                             })}
                             {isManager && (
-                              <button type="button" onClick={() => setEdit({ staff_id: p.id, shift_date: d })} aria-label={`Add a shift for ${p.full_name} on ${fmtDay(d, { weekday: 'long', month: 'long', day: 'numeric' })}`} className="press grid min-h-7 flex-1 place-items-center rounded-md text-teal-deep opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-teal/10">
+                              <button type="button" onClick={() => setEdit({ who: p.id, shift_date: d })} aria-label={`Add a shift for ${p.full_name} on ${fmtDay(d, { weekday: 'long', month: 'long', day: 'numeric' })}`} className="press grid min-h-7 flex-1 place-items-center rounded-md text-teal-deep opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-teal/10">
                                 <Plus className="size-4" aria-hidden="true" />
                               </button>
                             )}
@@ -148,6 +169,7 @@ export default function Schedule() {
       </div>
 
       <AnimatePresence>
+        {adding && <CrewForm key="crew" onClose={() => setAdding(false)} onSaved={(msg) => (setAdding(false), load(), notify(msg))} />}
         {edit && people && <ShiftForm key="shift" shift={edit} people={people} onClose={() => setEdit(null)} onSaved={(msg) => (setEdit(null), load(), notify(msg))} />}
       </AnimatePresence>
     </main>
@@ -157,7 +179,7 @@ export default function Schedule() {
 function ShiftForm({ shift, people, onClose, onSaved }) {
   const existing = Boolean(shift.id)
   const [f, setF] = useState({
-    staff_id: shift.staff_id ?? people[0]?.id ?? '',
+    who: shift.who ?? (shift.id ? who(shift) : people[0]?.id) ?? '',
     shift_date: shift.shift_date,
     start_time: shift.start_time ? hhmm(shift.start_time) : '07:00',
     end_time: shift.end_time ? hhmm(shift.end_time) : '15:00',
@@ -167,7 +189,8 @@ function ShiftForm({ shift, people, onClose, onSaved }) {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState(null)
   const set = (k) => (e) => setF((x) => ({ ...x, [k]: e.target.value }))
-  const name = people.find((p) => p.id === f.staff_id)?.full_name ?? 'them'
+  const person = people.find((p) => p.id === f.who)
+  const name = person?.full_name ?? 'them'
   const len = f.end_time > f.start_time ? hours({ start_time: f.start_time, end_time: f.end_time }) : 0
 
   const save = async (e) => {
@@ -175,7 +198,8 @@ function ShiftForm({ shift, people, onClose, onSaved }) {
     if (!len) return setErr('The shift has to end after it starts.')
     setBusy(true)
     setErr(null)
-    const row = { ...f, station: f.station.trim() || 'Counter', note: f.note.trim() }
+    const { who: id, ...rest } = f
+    const row = { ...rest, staff_id: person?.crew ? null : id, crew_id: person?.crew ? id : null, station: f.station.trim() || 'Counter', note: f.note.trim() }
     const { error } = existing ? await supabase.from('shifts').update(row).eq('id', shift.id) : await supabase.from('shifts').insert(row)
     setBusy(false)
     if (error) return setErr(/shifts_no_overlap/.test(error.message) ? `${name} already has a shift that overlaps those hours.` : error.message)
@@ -194,7 +218,7 @@ function ShiftForm({ shift, people, onClose, onSaved }) {
       <form onSubmit={save} className="space-y-4">
         <label className={LABEL}>
           Who
-          <select value={f.staff_id} onChange={set('staff_id')} className={`${FIELD} mt-1.5`}>
+          <select value={f.who} onChange={set('who')} className={`${FIELD} mt-1.5`}>
             {people.map((p) => <option key={p.id} value={p.id}>{p.full_name}</option>)}
           </select>
         </label>
@@ -220,6 +244,31 @@ function ShiftForm({ shift, people, onClose, onSaved }) {
             <Trash2 className="size-4" aria-hidden="true" /> Remove shift
           </button>
         )}
+      </form>
+    </Sheet>
+  )
+}
+
+function CrewForm({ onClose, onSaved }) {
+  const [name, setName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState(null)
+  const save = async (e) => {
+    e.preventDefault()
+    const full_name = name.trim()
+    if (!full_name) return setErr('Type a name.')
+    setBusy(true)
+    const { error } = await supabase.from('crew').insert({ full_name })
+    setBusy(false)
+    if (error) return setErr(error.message)
+    onSaved(`${full_name} added to the schedule`)
+  }
+  return (
+    <Sheet title="Add a name" subtitle="For people who don't need a login. They show on the schedule only." onClose={onClose}>
+      <form onSubmit={save} className="space-y-4">
+        <label className={LABEL}>Name<input autoFocus value={name} onChange={(e) => setName(e.target.value)} maxLength={80} placeholder="e.g. Ana Cruz" className={`${FIELD} mt-1.5`} /></label>
+        {err && <Problem>{err}</Problem>}
+        <Submit busy={busy}>Add to schedule</Submit>
       </form>
     </Sheet>
   )

@@ -30,19 +30,20 @@ export default function Overview() {
   const t = manilaToday()
 
   const load = useCallback(async () => {
-    const [rep, board, bk, rooms, stock, shifts, people] = await Promise.all([
+    const [rep, board, bk, rooms, stock, shifts, people, crew] = await Promise.all([
       supabase.rpc('sales_report', { p_from: t, p_to: t }),
       supabase.rpc('order_board'),
       supabase.from('bookings').select('id, ref, name, room_id, check_in, check_out, status, total, paid').in('status', ['pending', 'confirmed', 'checked_in']).lte('check_in', t).gte('check_out', t),
       supabase.from('rooms').select('id, name, color').eq('is_active', true),
       supabase.from('products').select('id, name, unit, stock_qty, reorder_level, kind').eq('is_active', true).neq('kind', 'made'),
-      supabase.from('shifts').select('staff_id, start_time, end_time, station').eq('shift_date', t).order('start_time'),
+      supabase.from('shifts').select('staff_id, crew_id, start_time, end_time, station').eq('shift_date', t).order('start_time'),
       supabase.from('profiles').select('id, full_name'),
+      supabase.from('crew').select('id, full_name'),
     ])
-    const err = [rep, board, bk, rooms, stock, shifts, people].find((r) => r.error)?.error
+    const err = [rep, board, bk, rooms, stock, shifts, people, crew].find((r) => r.error)?.error
     if (err) return setError(err.message)
     setError(null)
-    setD({ rep: rep.data, board: board.data, bookings: bk.data, rooms: rooms.data, low: stock.data.filter((p) => p.stock_qty <= p.reorder_level), shifts: shifts.data, names: Object.fromEntries(people.data.map((p) => [p.id, p.full_name])) })
+    setD({ rep: rep.data, board: board.data, bookings: bk.data, rooms: rooms.data, low: stock.data.filter((p) => p.stock_qty <= p.reorder_level), shifts: shifts.data, names: Object.fromEntries([...people.data, ...crew.data].map((p) => [p.id, p.full_name])) })
   }, [t])
   useEffect(() => {
     load()
@@ -126,7 +127,7 @@ function Today({ d, t }) {
                 const later = now < toMin(s.start_time)
                 return (
                   <li key={k} className="flex items-center gap-3 px-5 py-2.5">
-                    <span className="min-w-0 flex-1 truncate font-bold">{d.names[s.staff_id] ?? 'Someone'}</span>
+                    <span className="min-w-0 flex-1 truncate font-bold">{d.names[s.staff_id ?? s.crew_id] ?? 'Someone'}</span>
                     <span className="text-sm text-bean">{s.station}</span>
                     <span className="tabular w-32 text-right text-sm">{clock(s.start_time)}–{clock(s.end_time)}</span>
                     <span className="w-20 text-right">{on ? <Badge tone="ok">On now</Badge> : later ? <Badge tone="info">Later</Badge> : <Badge>Done</Badge>}</span>
