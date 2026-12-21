@@ -20,7 +20,7 @@ async function bookingMessage(admin, b) {
 
 const orderMessage = (o) => {
   const items = (o.items ?? []).reduce((n, i) => n + (Number(i.qty) || 0), 0)
-  return { title: `Website order · ${o.name}`, body: `${items} item${items === 1 ? '' : 's'}, ${o.mode === 'dine-in' ? 'dine-in' : 'pick-up'} ${day(o.ready_date)} ${o.ready_time}`, url: '/orders', tag: `order-${o.ref}` }
+  return { title: `Website order · ${o.name}`, body: `${items} item${items === 1 ? '' : 's'}, ${o.mode === 'dine-in' ? 'dine-in' : o.mode === 'delivery' ? 'delivery' : 'pick-up'} ${day(o.ready_date)} ${o.ready_time}`, url: '/orders', tag: `order-${o.ref}` }
 }
 
 export async function handleNotify(admin, { token, webhookSecret, expectedSecret, body = {} }, vapid, fetchFn) {

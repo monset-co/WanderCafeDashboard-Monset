@@ -6,6 +6,12 @@ import { readFileSync } from 'node:fs'
 import { PGlite } from '@electric-sql/pglite'
 import { btree_gist } from '@electric-sql/pglite/contrib/btree_gist'
 
+// Supabase Storage's two tables, enough for schema.sql's buckets and policies
+const STORAGE = `
+  create schema storage;
+  create table storage.buckets (id text primary key, name text, public boolean, file_size_limit bigint, allowed_mime_types text[]);
+  create table storage.objects (id uuid primary key default gen_random_uuid(), bucket_id text, name text);
+  alter table storage.objects enable row level security;`
 const db = new PGlite({ extensions: { btree_gist } })
 // Minimal Supabase stand-in: auth schema, auth.uid() from a session setting, the API roles.
 // No default grants: new Supabase projects don't expose tables to the API until granted, so the schema must.
@@ -16,6 +22,7 @@ await db.exec(`
   create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
   grant usage on schema public, auth to anon, authenticated, service_role;
   grant execute on function auth.uid() to anon, authenticated;
+  ${STORAGE}
 `)
 const sql = readFileSync(new URL('schema.sql', import.meta.url), 'utf8').replace(/create extension if not exists pgcrypto;/, '')
 await db.exec(sql)
@@ -58,6 +65,16 @@ await fails(M, `update products set stock_qty = 99 where id = $1`, /permission d
 await as(M, `update products set selling_price = 40 where id = $1`, [water])
 const ch = await one(`select old_value, new_value, changed_by from product_changes where product_id = '${water}' and field = 'selling_price'`)
 assert.deepEqual([ch.old_value, ch.new_value, ch.changed_by], ['35.00', '40.00', M]); ok('price change 35 → 40 logged under the manager')
+
+// ---- menu photos ----
+await as(M, `update products set image_path = 'cf01-abc123.webp' where id = $1`, [latte])
+const ph = await one(`select new_value, changed_by from product_changes where product_id = '${latte}' and field = 'image_path'`)
+assert.deepEqual([ph.new_value, ph.changed_by], ['cf01-abc123.webp', M]); ok('manager sets a photo; logged in History')
+await fails(M, `update products set image_path = '../x.png' where id = $1`, /image_path_check/, [latte]); ok('photo names must be a plain bucket file')
+await as(S, `update products set image_path = null where id = $1`, [latte])
+assert.equal((await one(`select image_path from products where id = '${latte}'`)).image_path, 'cf01-abc123.webp'); ok('staff cannot change a photo')
+const bucket = await one(`select public, file_size_limit from storage.buckets where id = 'menu-photos'`)
+assert.deepEqual([bucket.public, +bucket.file_size_limit], [true, 1048576]); ok('menu-photos bucket is public, 1 MB per file')
 
 await as(S, `insert into stock_movements (product_id, movement_type, qty, unit_cost, created_by) values ($1, 'purchase', 24, 12, $2)`, [water, S])
 let w = await one(`select stock_qty, unit_cost from products where id = '${water}'`)
@@ -218,6 +235,7 @@ assert.equal((await asWebsite(`select confirm_web_booking('WDR-T2') as r`))[0].r
 const web = new PGlite({ extensions: { btree_gist } })
 await web.exec(`
   create role anon nologin; create role authenticated nologin; create role service_role nologin; create schema auth;
+  ${STORAGE}
   create table auth.users (id uuid primary key, email text, raw_user_meta_data jsonb default '{}', last_sign_in_at timestamptz);
   create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
   grant usage on schema public, auth to anon, authenticated; grant execute on function auth.uid() to anon, authenticated;
