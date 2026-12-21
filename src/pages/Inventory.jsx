@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence } from 'motion/react'
-import { ChevronDown, CircleAlert, CircleCheck, CircleX, ClipboardCheck, EyeOff, History, ImagePlus, Loader2, PackageMinus, PackagePlus, Pencil, Plus, Search, SlidersHorizontal, Trash2, UtensilsCrossed } from 'lucide-react'
+import { Bike, ChevronDown, CircleAlert, CircleCheck, CircleX, ClipboardCheck, EyeOff, History, ImagePlus, Loader2, PackageMinus, PackagePlus, Pencil, Plus, Search, SlidersHorizontal, Trash2, UtensilsCrossed } from 'lucide-react'
 import { supabase } from '../lib/supabase.js'
 import { photoUrl, setPhoto, thumbOf } from '../lib/photo.js'
 import { fmtDateTime, money, moneyInput, pct } from '../lib/util.js'
@@ -72,6 +72,8 @@ export default function Inventory() {
           ]}
         />
       </div>
+
+      {products && <DeliveryFees fees={products.filter((p) => /^DL\d+$/.test(p.code)).sort((a, b) => a.code.localeCompare(b.code))} canEdit={isManager} onSaved={load} />}
 
       <div className="mt-6 flex flex-col gap-3 lg:flex-row lg:items-center">
         <label className="relative block lg:w-60 lg:shrink-0">
@@ -149,6 +151,71 @@ export default function Inventory() {
         )}
       </AnimatePresence>
     </main>
+  )
+}
+
+// The website's delivery fees: one product per distance band (DL01-DL03), charged on every delivery order.
+// The bands themselves (how far each reaches) live in the website's src/lib/order.js.
+function DeliveryFees({ fees, canEdit, onSaved }) {
+  const notify = useToast()
+  const [draft, setDraft] = useState({}) // code -> typed price
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState(null)
+  if (!fees.length) return null
+  const changed = fees.filter((f) => draft[f.code] != null && draft[f.code] !== '' && Number(draft[f.code]) !== Number(f.selling_price))
+
+  const save = async (e) => {
+    e.preventDefault()
+    setBusy(true)
+    setErr(null)
+    for (const f of changed) {
+      const { error } = await supabase.from('products').update({ selling_price: Number(draft[f.code]) }).eq('id', f.id)
+      if (error) {
+        setBusy(false)
+        return setErr(error.message)
+      }
+    }
+    setBusy(false)
+    setDraft({})
+    notify('Delivery fees saved. The website shows the new fees within a minute.')
+    onSaved()
+  }
+
+  return (
+    <form onSubmit={save} className={`${CARD} mt-6 p-5`}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="flex items-center gap-2 text-lg font-bold"><Bike className="size-5 text-teal-deep" aria-hidden="true" /> Delivery fees</h2>
+          <p className="mt-0.5 text-sm text-bean">Charged on website delivery orders, by distance from the cafe to the guest's pin.</p>
+        </div>
+        {canEdit && changed.length > 0 && (
+          <button type="submit" disabled={busy} className={`${BTN.primary} h-10`}>
+            {busy && <Loader2 className="size-4 animate-spin" aria-hidden="true" />} Save {changed.length === 1 ? 'fee' : 'fees'}
+          </button>
+        )}
+      </div>
+      <div className="mt-4 grid gap-3 sm:grid-cols-3">
+        {fees.map((f) => (
+          <label key={f.id} className="rounded-lg bg-parchment/30 p-3 ring-1 ring-parchment">
+            <span className="block text-sm font-semibold">{f.name.replace(/^Delivery fee\s*/, '').replace(/^\((.*)\)$/, '$1') || f.name}</span>
+            <span className="mt-2 flex max-w-[10rem] items-center gap-1.5">
+              <span className="text-bean">₱</span>
+              <input
+                inputMode="decimal"
+                disabled={!canEdit}
+                value={draft[f.code] ?? String(+f.selling_price)}
+                onChange={moneyInput((v) => setDraft((d) => ({ ...d, [f.code]: v })))}
+                aria-label={`${f.name} price`}
+                className={`${FIELD} tabular`}
+              />
+              {!f.is_active && <span className="text-xs font-semibold text-honey">Hidden</span>}
+            </span>
+          </label>
+        ))}
+      </div>
+      {!canEdit && <p className="mt-3 text-xs text-bean">Only a manager can change the fees.</p>}
+      {err && <div className="mt-3"><Problem>{err}</Problem></div>}
+    </form>
   )
 }
 
@@ -337,7 +404,7 @@ function DetailsTab({ product: p, isManager, categories, onDone, onPhoto }) {
   return (
     <form onSubmit={save} className="space-y-4">
       {ro && <p className="rounded-lg bg-parchment/60 px-3.5 py-2.5 text-sm text-bean">Only a manager can change items and prices.</p>}
-      {p && p.kind !== 'supply' && <PhotoField product={p} canEdit={!ro} onChanged={onPhoto} />}
+      {p && p.kind !== 'supply' && p.category !== 'Delivery' && <PhotoField product={p} canEdit={!ro} onChanged={onPhoto} />}
       <fieldset disabled={ro} className="space-y-4">
         <div role="radiogroup" aria-label="Type" className="grid gap-2">
           {[['made', 'Made to order', 'Cooked or brewed per order. Sold, not counted.'], ['good', 'Ready to sell', 'Bottled drinks, snacks. Sold and counted.'], ['supply', 'Supply', 'Beans, milk, cups. Counted, never sold.']].map(([v, t, d]) => (

@@ -900,15 +900,20 @@ begin
   return (
     select coalesce(jsonb_agg(o order by o.sold_at), '[]'::jsonb) from (
       select s.id, s.sale_no, s.sold_at, s.order_type, s.order_status, s.completed_at, s.customer_name, s.note,
+             s.total,
              coalesce(pf.full_name, case when s.source = 'web' then 'Website' end, 'Unknown') as staff_name,
              s.source, s.ready_at,
-             -- website orders only: 'to_verify' | 'paid' | 'cash', the payment method, the mode, the rider leaving
+             -- website orders only: 'to_verify' | 'paid' | 'cash' (old orders), the payment method, the mode, the rider leaving
              case when w.id is null then null
                   when w.status = 'paid' then 'paid'
                   when w.payment_method = 'cash' then 'cash'
                   else 'to_verify' end as web_payment,
              w.payment_method as web_method, w.mode as web_mode, w.dispatched_at,
              w.ref as web_ref, w.created_at as web_placed_at,
+             -- for the staff and the rider
+             w.phone as web_phone, nullif(w.notes, '') as web_notes,
+             w.delivery_address as web_address, w.delivery_lat as web_lat, w.delivery_lng as web_lng,
+             (select (i->>'unit')::numeric from jsonb_array_elements(w.items) i where i->>'code' like 'DL%' limit 1) as web_fee,
              -- for checking a payment: managers and admins only
              case when v_mgr then w.total end as web_total,
              case when v_mgr then w.proof_path end as web_proof,
@@ -924,6 +929,56 @@ begin
        order by s.sold_at desc
        limit 120
     ) o
+  );
+end $$;
+
+-- Pre-orders due after today, soonest first. Anyone on shift.
+create or replace function public.upcoming_web_orders()
+returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_staff() then
+    raise exception 'Not authorized';
+  end if;
+  return (
+    select coalesce(jsonb_agg(o order by o.ready_at), '[]'::jsonb) from (
+      select s.id, s.sale_no, s.ready_at, s.order_type, s.customer_name, s.total, nullif(s.note, '') as note,
+             w.ref as web_ref, w.mode as web_mode, w.payment_method as web_method,
+             case when w.status = 'paid' then 'paid' when w.payment_method = 'cash' then 'cash' else 'to_verify' end as web_payment,
+             w.phone as web_phone, nullif(w.notes, '') as web_notes,
+             w.delivery_address as web_address, w.delivery_lat as web_lat, w.delivery_lng as web_lng,
+             (select coalesce(jsonb_agg(jsonb_build_object('name', si.product_name, 'qty', si.qty) order by si.product_name), '[]'::jsonb)
+                from public.sale_items si where si.sale_id = s.id) as items
+        from public.sales s
+        join public.orders w on w.sale_id = s.id
+       where s.status = 'completed'
+         and (s.ready_at at time zone 'Asia/Manila')::date > (now() at time zone 'Asia/Manila')::date
+       order by s.ready_at
+       limit 200
+    ) o
+  );
+end $$;
+
+-- The website order behind one sale, for the Sales receipt: null for a register sale. Anyone on shift.
+create or replace function public.web_order_info(p_sale_id uuid)
+returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_staff() then
+    raise exception 'Not authorized';
+  end if;
+  return (
+    select jsonb_build_object(
+             'ref', w.ref, 'mode', w.mode, 'method', w.payment_method,
+             'payment', case when w.status = 'paid' then 'paid' when w.payment_method = 'cash' then 'cash' else 'to_verify' end,
+             'placed_at', w.created_at, 'paid_at', w.paid_at, 'dispatched_at', w.dispatched_at,
+             'ready_at', s.ready_at, 'phone', w.phone, 'email', nullif(w.email, ''), 'notes', nullif(w.notes, ''),
+             'address', w.delivery_address, 'lat', w.delivery_lat, 'lng', w.delivery_lng,
+             'fee', (select (i->>'unit')::numeric from jsonb_array_elements(w.items) i where i->>'code' like 'DL%' limit 1),
+             'total', w.total)
+      from public.orders w
+      join public.sales s on s.id = w.sale_id
+     where w.sale_id = p_sale_id
   );
 end $$;
 
@@ -951,6 +1006,10 @@ end $$;
 revoke all on function public.order_board() from public, anon;
 revoke all on function public.set_order_status(uuid, text) from public, anon;
 grant execute on function public.order_board() to authenticated;
+revoke all on function public.upcoming_web_orders() from public, anon;
+revoke all on function public.web_order_info(uuid) from public, anon;
+grant execute on function public.upcoming_web_orders() to authenticated;
+grant execute on function public.web_order_info(uuid) to authenticated;
 grant execute on function public.set_order_status(uuid, text) to authenticated;
 
 -- ---------------------------------------------------------------------
@@ -1166,7 +1225,7 @@ insert into public.products (code, name, category, kind, selling_price, sort) va
   -- delivery fees by distance (the website's DELIVERY.tiers): see migration 20261209000000_delivery_fees.sql
   ('DL01', 'Delivery fee (up to 1 km)',  'Delivery',         'made',  40, 1),
   ('DL02', 'Delivery fee (1–3 km)',      'Delivery',         'made',  55, 2),
-  ('DL03', 'Delivery fee (town proper)', 'Delivery',         'made',  80, 3)
+  ('DL03', 'Delivery fee (3 km and beyond)', 'Delivery',   'made',  80, 3)
 on conflict (code) do nothing;
 
 -- ---------------------------------------------------------------------
@@ -1297,28 +1356,20 @@ begin
                          when 'cash' then 'cash' when 'bank_transfer' then 'bank_transfer' else 'other' end;
   v_ready := (o.ready_date + o.ready_time::time) at time zone 'Asia/Manila';
   v_note := concat_ws(' · ',
-    case
-      when p_verified then null
-      when v_pay = 'cash' then 'CASH ' || case o.mode when 'delivery' then 'ON DELIVERY' when 'dine-in' then 'AT THE TABLE' else 'ON PICKUP' end
-      else 'PAYMENT TO VERIFY (' || case v_pay when 'gcash' then 'GCash' when 'bank_transfer' then 'bank transfer' else v_pay end || ')'
-    end,
-    'Website ' || o.ref,
-    case o.mode when 'delivery' then 'Deliver ' else 'Ready ' end || to_char(v_ready at time zone 'Asia/Manila', 'Dy Mon FMDD, FMHH12:MI AM'),
-    o.phone,
     nullif(o.notes, ''),
     nullif(p_extra, ''),
     case when cardinality(v_miss) > 0 then 'NOT ON THE POS MENU: ' || array_to_string(v_miss, ', ') end);
 
   -- Same path as the register (prices, stock, sale items), keyed so a retry never doubles it.
-  v_sale := public.record_sale(v_items, 'other', 0, null, o.name, v_note, md5(o.ref)::uuid, null,
+  v_sale := public.record_sale(v_items, 'other', 0, null, o.name, nullif(v_note, ''), md5(o.ref)::uuid, null,
                                case o.mode when 'dine-in' then 'dine_in' when 'delivery' then 'delivery' else 'take_out' end);
   select total into v_total from public.sales where id = v_sale;
   if round(v_total * 100) <> o.total then
-    v_note := v_note || format(' · %s P%s, POS PRICE P%s', case when p_verified then 'PAID ONLINE' else 'WEBSITE TOTAL' end,
-                               to_char(o.total / 100.0, 'FM999990.00'), to_char(v_total, 'FM999990.00'));
+    v_note := concat_ws(' · ', nullif(v_note, ''), format('%s P%s, POS PRICE P%s', case when p_verified then 'PAID ONLINE' else 'WEBSITE TOTAL' end,
+                               to_char(o.total / 100.0, 'FM999990.00'), to_char(v_total, 'FM999990.00')));
   end if;
   update public.sales
-     set source = 'web', web_ref = o.ref, ready_at = v_ready, note = v_note,
+     set source = 'web', web_ref = o.ref, ready_at = v_ready, note = nullif(v_note, ''),
          payment_method = v_pay,
          payment_ref = p_payment_id,
          order_status = 'preparing', completed_at = null -- someone hands it over, even if it's all bottled
