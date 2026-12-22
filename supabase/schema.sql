@@ -1527,6 +1527,10 @@ grant execute on function public.new_web_orders(), public.ack_web_orders(uuid[])
 grant usage on schema public to service_role;
 grant select on public.products, public.sales, public.rooms to service_role;
 grant select, insert, update on public.orders, public.bookings to service_role;
+-- The dashboard's server routes (server/notify.js, server/staff.js): migrations/20261222010000_server_grants.sql
+grant select on public.profiles, public.announcements, public.push_subscriptions to service_role;
+grant update (full_name, role) on public.profiles to service_role;
+grant delete on public.push_subscriptions to service_role;
 
 revoke all on function public.record_web_order(text, text, text, boolean, text), public.confirm_web_booking(text, text) from public, anon, authenticated;
 grant execute on function public.record_web_order(text, text, text, boolean, text), public.confirm_web_booking(text, text) to service_role;

@@ -9,7 +9,8 @@ export async function handleStaff(admin, token, body = {}) {
   if (!token) return fail(401, 'Sign in again.')
   const { data: auth, error: authErr } = await admin.auth.getUser(token)
   if (authErr || !auth?.user) return fail(401, 'Sign in again.')
-  const { data: me } = await admin.from('profiles').select('role').eq('id', auth.user.id).maybeSingle()
+  const { data: me, error: meErr } = await admin.from('profiles').select('role').eq('id', auth.user.id).maybeSingle()
+  if (meErr) return fail(500, meErr.message)
   if (me?.role !== 'admin') return fail(403, 'Only an admin can manage staff.')
 
   const password = String(body.password ?? '')

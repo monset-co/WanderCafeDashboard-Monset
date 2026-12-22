@@ -16,7 +16,7 @@ const db = new PGlite({ extensions: { btree_gist } })
 // Minimal Supabase stand-in: auth schema, auth.uid() from a session setting, the API roles.
 // No default grants: new Supabase projects don't expose tables to the API until granted, so the schema must.
 await db.exec(`
-  create role anon nologin; create role authenticated nologin; create role service_role nologin;
+  create role anon nologin; create role authenticated nologin; create role service_role nologin bypassrls; -- as on Supabase
   create schema auth;
   create table auth.users (id uuid primary key, email text, raw_user_meta_data jsonb default '{}', last_sign_in_at timestamptz);
   create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
@@ -210,6 +210,15 @@ const asWebsite = async (q, params) => {
   await db.exec('set role service_role')
   try { return (await db.query(q, params)).rows } finally { await db.exec('reset role'); await db.query(`select set_config('request.jwt.claim.role', '', false)`) }
 }
+// the dashboard's server routes use the same key: role lookup, devices, updates, setting up a new login
+assert.equal((await asWebsite(`select role from profiles where id = '${M}'`))[0].role, 'manager')
+assert.equal((await asWebsite('select s.id, p.role from push_subscriptions s join profiles p on p.id = s.user_id')).length, 1)
+await asWebsite('select id, title, body, audience from announcements')
+await asWebsite(`update profiles set full_name = 'Rita New', role = 'staff' where id = '${X}'`)
+assert.equal((await one(`select role from profiles where id = '${X}'`)).role, 'staff')
+await db.query(`update profiles set role = 'inactive' where id = '${X}'`)
+await asWebsite(`delete from push_subscriptions where endpoint = 'https://nowhere'`)
+await assert.rejects(asWebsite('delete from profiles'), /permission denied/); ok('the server key can look up roles, send pushes and set up logins, nothing more')
 const todayPH = (await one(`select (now() at time zone 'Asia/Manila')::date::text d`)).d
 await db.query(`insert into orders (ref, items, total, mode, ready_date, ready_time, name, email, phone, notes)
   values ('WDO-T1', $1, 25000, 'pickup', $2, '23:59', 'Web Wanda', 'w@x.ph', '0917 000 0000', 'Less ice')`,

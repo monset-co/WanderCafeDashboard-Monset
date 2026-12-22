@@ -39,7 +39,8 @@ export async function handleNotify(admin, { token, webhookSecret, expectedSecret
     if (!token) return fail(401, 'Sign in again.')
     const { data: auth, error } = await admin.auth.getUser(token)
     if (error || !auth?.user) return fail(401, 'Sign in again.')
-    const { data: me } = await admin.from('profiles').select('role').eq('id', auth.user.id).maybeSingle()
+    const { data: me, error: roleErr } = await admin.from('profiles').select('role').eq('id', auth.user.id).maybeSingle()
+    if (roleErr) return fail(500, roleErr.message)
     if (!ALL.includes(me?.role)) return fail(403, 'No access.')
 
     if (body.kind === 'test') {
