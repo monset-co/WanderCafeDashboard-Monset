@@ -83,6 +83,15 @@ assert.equal(r.json.sent, 0); console.log('  ✓ later edits to it do not alert 
 const wo = { ref: 'WDO-1', name: 'Wanda', mode: 'pickup', ready_date: '2030-02-01', ready_time: '10:30', items: [{ qty: 2 }, { qty: 1 }] }
 r = await hook({ type: 'UPDATE', table: 'orders', record: { ...wo, sale_id: 's1' }, old_record: { ...wo, sale_id: null } })
 assert.equal(r.json.devices, 3); console.log('  ✓ a paid website order alerts the whole team')
+r = await hook({ type: 'UPDATE', table: 'orders', record: { ...wo, sale_id: 's1', seen_at: 'now' }, old_record: { ...wo, sale_id: 's1', seen_at: null } })
+assert.equal(r.json.sent, 0); console.log('  ✓ tapping Got it on an order does not alert again')
+const mine = { ...sub, id: 9, user_id: 'stf', profiles: { role: 'staff' } }
+let pushed
+await handleNotify({ from: () => ({ select: async () => ({ data: [mine] }) }) },
+  { webhookSecret: 'right', expectedSecret: 'right', body: { type: 'UPDATE', table: 'orders', record: { ...wo, sale_id: 's1' }, old_record: { ...wo, sale_id: null } } },
+  vapid, async (_, init) => (pushed = init.body, { status: 201 }))
+const note = JSON.parse(ece.decrypt(Buffer.from(pushed), { version: 'aes128gcm', privateKey: ua, authSecret: Buffer.from(authSecret) }).toString('utf8'))
+assert.equal(note.urgent, true); console.log('  ✓ website order pushes are marked urgent')
 r = await handleNotify(fake('admin'), { token: 'tok', body: { kind: 'test' } }, {}, fetchFn)
 assert.equal(r.status, 500); console.log('  ✓ missing VAPID keys explain themselves')
 console.log('push: all checks passed')

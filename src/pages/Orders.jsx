@@ -4,7 +4,7 @@ import { BadgeCheck, Bike, CalendarClock, Check, ChevronDown, Clock, ExternalLin
 import { Link } from 'react-router'
 import { LatestUpdate } from '../components/LatestUpdate.jsx'
 import { supabase } from '../lib/supabase.js'
-import { cents, money, ORDER_TYPE, ORDER_TYPES, receiptNo } from '../lib/util.js'
+import { cents, fmtDateTime, money, ORDER_TYPE, ORDER_TYPES, receiptNo } from '../lib/util.js'
 import { useAuth } from '../auth.jsx'
 import { BTN, CARD, Chips, PageHeader, Problem, Sheet, useToast } from '../components/ui.jsx'
 import { TYPE_ICON } from './Register.jsx'
@@ -19,7 +19,7 @@ const wait = (m) => (m >= 25 ? ['bg-tomato/10 text-tomato', `${m} min`] : m >= 1
 export default function Orders() {
   const notify = useToast()
   const { isManager } = useAuth()
-  const [checking, setChecking] = useState(null) // the website order whose receipt is open
+  const [openId, setOpenId] = useState(null) // the order whose details are open
   const [orders, setOrders] = useState(null)
   const [upcoming, setUpcoming] = useState([]) // website pre-orders for a later date
   const [error, setError] = useState(null)
@@ -42,7 +42,8 @@ export default function Orders() {
     const clock = setInterval(() => tick((n) => n + 1), 30000)
     const wake = () => document.visibilityState === 'visible' && load()
     document.addEventListener('visibilitychange', wake)
-    return () => (clearInterval(poll), clearInterval(clock), document.removeEventListener('visibilitychange', wake))
+    addEventListener('wander-orders-seen', load) // "Got it" on the new-order alert
+    return () => (removeEventListener('wander-orders-seen', load), clearInterval(poll), clearInterval(clock), document.removeEventListener('visibilitychange', wake))
   }, [load])
 
   // Optimistic: the card moves at once and goes back if the save fails.
@@ -77,6 +78,7 @@ export default function Orders() {
   const setDispatched = (o, out) =>
     webAction(o, { dispatched_at: out ? new Date().toISOString() : null }, 'set_web_dispatched', { p_sale_id: o.id, p_out: out }, out ? `${receiptNo(o.sale_no)} out for delivery` : null)
 
+  const opened = openId && [...(orders ?? []), ...upcoming].find((o) => o.id === openId)
   const list = (orders ?? []).filter((o) => type === 'all' || o.order_type === type)
   const preparing = list.filter((o) => o.order_status === 'preparing').sort((a, b) => a.sold_at.localeCompare(b.sold_at))
   const done = list.filter((o) => o.order_status === 'completed').sort((a, b) => (b.completed_at ?? '').localeCompare(a.completed_at ?? ''))
@@ -107,7 +109,7 @@ export default function Orders() {
           <motion.ul layout className="grid gap-3 sm:grid-cols-2">
             <AnimatePresence mode="popLayout" initial={false}>
               {preparing.map((o) => (
-                <OrderCard key={o.id} o={o} canVerify={isManager} onDone={() => setStatus(o, 'completed')} onCheck={() => setChecking(o)} onDispatch={(out) => setDispatched(o, out)} />
+                <OrderCard key={o.id} o={o} canVerify={isManager} onDone={() => setStatus(o, 'completed')} onOpen={() => setOpenId(o.id)} onDispatch={(out) => setDispatched(o, out)} />
               ))}
             </AnimatePresence>
           </motion.ul>
@@ -120,18 +122,20 @@ export default function Orders() {
           {orders && done.length === 0 && <p className={`${CARD} px-5 py-10 text-center text-bean`}>Nothing completed yet today.</p>}
           <motion.ul layout className="grid gap-2">
             <AnimatePresence mode="popLayout" initial={false}>
-              {done.map((o) => <DoneCard key={o.id} o={o} onUndo={() => setStatus(o, 'preparing')} />)}
+              {done.map((o) => <DoneCard key={o.id} o={o} onOpen={() => setOpenId(o.id)} onUndo={() => setStatus(o, 'preparing')} />)}
             </AnimatePresence>
           </motion.ul>
         </section>
       </div>
-      {upcoming.length > 0 && <Upcoming list={upcoming} />}
+      {upcoming.length > 0 && <Upcoming list={upcoming} onOpen={setOpenId} />}
       <AnimatePresence>
-        {checking && (
-          <ReceiptSheet
-            o={checking}
-            onClose={() => setChecking(null)}
-            onConfirm={() => (verifyPayment(checking), setChecking(null))}
+        {opened && (
+          <OrderSheet
+            key={opened.id}
+            o={opened}
+            canVerify={isManager}
+            onClose={() => setOpenId(null)}
+            onConfirm={() => (verifyPayment(opened), setOpenId(null))}
           />
         )}
       </AnimatePresence>
@@ -152,6 +156,10 @@ function TypeTag({ type }) {
 }
 
 const METHOD = { gcash: 'GCash', bank_transfer: 'Bank transfer' }
+
+// Tapping anywhere on a card opens it, except on its own buttons and links. Keyboards use the order number.
+const openCard = (onOpen) => (e) => !e.target.closest('button, a') && onOpen()
+const OPENABLE = 'cursor-pointer transition-shadow hover:shadow-md'
 
 // Website orders: how it's paid, and (delivery) whether the rider has left
 function WebStatus({ o, canVerify, onCheck, onDispatch }) {
@@ -196,9 +204,17 @@ function WebStatus({ o, canVerify, onCheck, onDispatch }) {
   )
 }
 
-function OrderCard({ o, canVerify, onDone, onCheck, onDispatch }) {
+// Website orders: "New" until someone taps Got it on the alert, then who that was.
+function Seen({ o }) {
+  if (!o.web_ref) return null
+  if (o.web_seen === false) return <p className="mt-2 w-fit rounded-full bg-tomato px-2.5 py-1 text-xs font-extrabold text-paper">New</p>
+  return o.web_seen_by ? <p className="mt-1 text-xs text-bean">Seen by {o.web_seen_by}</p> : null
+}
+
+function OrderCard({ o, canVerify, onDone, onOpen, onDispatch }) {
   const m = mins(o.sold_at)
   const [tone, label] = wait(m)
+  const isNew = o.web_seen === false && Boolean(o.web_ref) // a website order nobody has acknowledged
   const fresh = m < 1
   return (
     <motion.li
@@ -207,12 +223,14 @@ function OrderCard({ o, canVerify, onDone, onCheck, onDispatch }) {
       initial={{ opacity: 0, transform: 'scale(0.96)' }}
       animate={{ opacity: 1, transform: 'scale(1)' }}
       exit={{ opacity: 0, transition: { duration: 0.12 } }}
-      className={`${CARD} flex flex-col p-4 ${fresh ? 'ring-2 ring-tiffany' : ''}`}
+      onClick={openCard(onOpen)}
+      className={`${CARD} ${OPENABLE} flex flex-col p-4 ${isNew ? 'ring-4 ring-tomato' : fresh ? 'ring-2 ring-tiffany' : ''}`}
     >
       <div className="flex items-start justify-between gap-3">
         <div>
-          <p className="tabular font-display text-3xl leading-none font-semibold tracking-[-0.02em]">{receiptNo(o.sale_no)}</p>
+          <button type="button" onClick={onOpen} aria-label={`Open order ${receiptNo(o.sale_no)}`} className="tabular font-display text-3xl leading-none font-semibold tracking-[-0.02em] hover:underline">{receiptNo(o.sale_no)}</button>
           <p className="mt-1.5 text-xs text-bean">{time(o.sold_at)} · {o.staff_name}</p>
+          <Seen o={o} />
           {o.total != null && (
             <p className="tabular mt-2 text-xl leading-none font-bold text-teal-deep" aria-label={`Total ${money(o.total)}`}>{money(o.total)}</p>
           )}
@@ -246,7 +264,7 @@ function OrderCard({ o, canVerify, onDone, onCheck, onDispatch }) {
       ) : (
         o.note && <Note text={o.note} />
       )}
-      <WebStatus o={o} canVerify={canVerify} onCheck={onCheck} onDispatch={onDispatch} />
+      <WebStatus o={o} canVerify={canVerify} onCheck={onOpen} onDispatch={onDispatch} />
       <button type="button" onClick={onDone} className={`${BTN.primary} mt-4 h-12 w-full text-base`}>
         <Check className="size-5" aria-hidden="true" /> Done
       </button>
@@ -274,7 +292,7 @@ function Note({ text }) {
 }
 
 // Website pre-orders for a later date: they join the board on their day; until then, here for planning.
-function Upcoming({ list }) {
+function Upcoming({ list, onOpen }) {
   const [open, setOpen] = useState(true)
   return (
     <section aria-labelledby="col-later" className="mt-8">
@@ -286,13 +304,14 @@ function Upcoming({ list }) {
       {open && (
         <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {list.map((o) => (
-            <li key={o.id} className={`${CARD} p-4`}>
+            <li key={o.id} onClick={openCard(() => onOpen(o.id))} className={`${CARD} ${OPENABLE} p-4 ${o.web_seen === false ? 'ring-4 ring-tomato' : ''}`}>
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <p className="inline-flex items-center gap-1.5 text-sm font-bold text-teal-deep">
                     <CalendarClock className="size-4" aria-hidden="true" /> {readyText(o.ready_at)}
                   </p>
-                  <p className="mt-1 text-sm font-bold">{o.customer_name ?? 'Website order'} <span className="font-normal text-bean">· {receiptNo(o.sale_no)}</span></p>
+                  <p className="mt-1 text-sm font-bold">{o.customer_name ?? 'Website order'} <button type="button" onClick={() => onOpen(o.id)} aria-label={`Open order ${receiptNo(o.sale_no)}`} className="font-normal text-bean hover:underline">· {receiptNo(o.sale_no)}</button></p>
+                  <Seen o={o} />
                 </div>
                 <div className="flex flex-col items-end gap-1.5">
                   <TypeTag type={o.order_type} />
@@ -308,7 +327,7 @@ function Upcoming({ list }) {
                 <WebDetails showWhen={false} o={{ mode: o.web_mode, phone: o.web_phone, notes: o.web_notes, address: o.web_address, lat: o.web_lat, lng: o.web_lng }} />
               </div>
               <p className={`mt-3 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold ${o.web_payment === 'paid' ? 'bg-leaf/12 text-leaf' : 'bg-honey/10 text-honey'}`}>
-                <Wallet className="size-3.5" aria-hidden="true" /> {o.web_payment === 'paid' ? `Paid · ${METHOD[o.web_method] ?? 'online'}` : `${METHOD[o.web_method] ?? 'Payment'} to verify on the day`}
+                <Wallet className="size-3.5" aria-hidden="true" /> {o.web_payment === 'paid' ? `Paid · ${METHOD[o.web_method] ?? 'online'}` : `${METHOD[o.web_method] ?? 'Payment'} to verify`}
               </p>
             </li>
           ))}
@@ -318,7 +337,7 @@ function Upcoming({ list }) {
   )
 }
 
-function DoneCard({ o, onUndo }) {
+function DoneCard({ o, onOpen, onUndo }) {
   return (
     <motion.li
       layoutId={o.id}
@@ -326,12 +345,13 @@ function DoneCard({ o, onUndo }) {
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0, transition: { duration: 0.12 } }}
-      className={`${CARD} flex items-center gap-3 px-4 py-3`}
+      onClick={openCard(onOpen)}
+      className={`${CARD} ${OPENABLE} flex items-center gap-3 px-4 py-3`}
     >
       <span className="grid size-8 shrink-0 place-items-center rounded-full bg-leaf/12 text-leaf"><Check className="size-4" aria-hidden="true" /></span>
       <div className="min-w-0 flex-1">
         <p className="truncate text-sm font-bold">
-          <span className="tabular">{receiptNo(o.sale_no)}</span> · {ORDER_TYPE[o.order_type] ?? 'Dine-in'}{o.customer_name ? ` · ${o.customer_name}` : ''}
+          <button type="button" onClick={onOpen} aria-label={`Open order ${receiptNo(o.sale_no)}`} className="tabular hover:underline">{receiptNo(o.sale_no)}</button> · {ORDER_TYPE[o.order_type] ?? 'Dine-in'}{o.customer_name ? ` · ${o.customer_name}` : ''}
         </p>
         <p className="tabular truncate text-xs text-bean">
           {o.completed_at ? `Done ${time(o.completed_at)} · ${mins(o.sold_at, o.completed_at)} min` : 'Done'} · {o.items.map((i) => `${i.qty}× ${i.name}`).join(', ')}
@@ -344,75 +364,112 @@ function DoneCard({ o, onUndo }) {
   )
 }
 
-// The owner's check before confirming a GCash / bank payment: the guest's receipt screenshot next to what
-// the order should come to. Opens the private receipt with a 5-minute signed link (managers and admins only).
-function ReceiptSheet({ o, onClose, onConfirm }) {
+// Everything about one order: items, total, the guest's details and (website orders) the payment. Managers and
+// admins also see the guest's receipt screenshot, before and after confirming it.
+function OrderSheet({ o, canVerify, onClose, onConfirm }) {
+  const [loaded, setLoaded] = useState(false) // the receipt has actually shown (or can be opened)
+  const method = METHOD[o.web_method] ?? 'Payment'
+  const web = Boolean(o.web_ref)
+  const toVerify = web && o.web_payment === 'to_verify'
+  const extraNote = web ? (o.note && o.note !== o.web_notes ? o.note.replace(o.web_notes ?? '\u0000', '').replace(/^ · | · $/g, '') : null) : o.note
+  return (
+    <Sheet
+      title={`Order ${receiptNo(o.sale_no)}`}
+      subtitle={[ORDER_TYPE[o.order_type] ?? 'Dine-in', o.customer_name, web ? 'Website' : o.staff_name].filter(Boolean).join(' · ')}
+      onClose={onClose}
+      wide
+      footer={
+        toVerify && canVerify && (
+          <div className="flex flex-col gap-2 sm:flex-row-reverse">
+            <button type="button" onClick={onConfirm} disabled={!loaded} className={`${BTN.primary} h-12 flex-1 text-base`}>
+              <BadgeCheck className="size-5" aria-hidden="true" /> Payment received, confirm
+            </button>
+            <button type="button" onClick={onClose} className={`${BTN.quiet} h-12`}>Not yet</button>
+          </div>
+        )
+      }
+    >
+      <div className="flex flex-col gap-4">
+      <section className={`${CARD} p-5`} aria-label="Items">
+        <ul className="space-y-1.5">
+          {o.items.map((i, k) => (
+            <li key={k} className="flex gap-2"><span className="tabular w-8 shrink-0 font-extrabold text-teal-deep">{i.qty}×</span><span className="font-semibold">{i.name}</span></li>
+          ))}
+        </ul>
+        {o.total != null && (
+          <p className="mt-4 flex items-end justify-between border-t border-dashed border-parchment pt-3 font-bold">Total <span className="tabular font-display text-3xl leading-none font-semibold text-teal-deep">{money(o.total)}</span></p>
+        )}
+        <p className="tabular mt-3 text-sm text-bean">
+          Ordered {fmtDateTime(o.web_placed_at ?? o.sold_at)}{o.completed_at && ` · Done ${time(o.completed_at)}`}
+        </p>
+        <Seen o={o} />
+        <Note text={extraNote} />
+      </section>
+
+      {web && (
+        <section className={`${CARD} p-5`} aria-label="Guest details">
+          <WebDetails o={{ mode: o.web_mode, ready_at: o.ready_at, phone: o.web_phone, notes: o.web_notes, address: o.web_address, lat: o.web_lat, lng: o.web_lng, fee: o.web_fee }} />
+          <p className="mt-3 text-xs text-bean">Website reference <span className="font-mono font-semibold text-espresso">{o.web_ref}</span></p>
+        </section>
+      )}
+
+      {web && (
+        // first while it needs checking, so nobody confirms without seeing the receipt
+        <section className={`${CARD} p-5 ${toVerify && canVerify ? 'order-first' : ''}`} aria-labelledby="pay-h">
+          <div className="flex items-center justify-between gap-3">
+            <h3 id="pay-h" className="font-bold">{method}</h3>
+            <span className={`rounded-full px-2.5 py-1 text-xs font-bold ${o.web_payment === 'paid' ? 'bg-leaf/12 text-leaf' : 'bg-honey/10 text-honey'}`}>
+              {o.web_payment === 'paid' ? 'Paid' : o.web_payment === 'cash' ? 'Collect payment' : 'To verify'}
+            </span>
+          </div>
+          {canVerify ? (
+            <>
+              {o.web_total != null && <p className="mt-3 text-sm text-bean">Amount the guest should have sent <b className="tabular block font-display text-4xl font-semibold text-teal-deep">{cents(o.web_total)}</b></p>}
+              {toVerify && (
+                <p className="mt-3 text-sm text-bean">
+                  Match the <b className="text-espresso">amount</b>, the <b className="text-espresso">date and time</b>, and the <b className="text-espresso">reference number</b> against your {method === 'GCash' ? 'GCash app' : 'bank app'} before confirming. The guest's tracking page updates as soon as you confirm.
+                </p>
+              )}
+              {o.web_payment !== 'cash' && <Receipt path={o.web_proof} webRef={o.web_ref} onLoaded={() => setLoaded(true)} />}
+            </>
+          ) : (
+            <p className="mt-2 text-sm text-bean">Only the owner and managers can see payment receipts.</p>
+          )}
+        </section>
+      )}
+      </div>
+    </Sheet>
+  )
+}
+
+// The guest's receipt screenshot, through a private 5-minute link.
+function Receipt({ path, webRef, onLoaded }) {
   const [url, setUrl] = useState(null)
   const [problem, setProblem] = useState(null)
+  const [noPreview, setNoPreview] = useState(false)
   useEffect(() => {
-    if (!o.web_proof) return setProblem('This order has no receipt attached.')
+    if (!path) return setProblem('This order has no receipt attached.')
     let alive = true
-    supabase.storage.from('payment-proofs').createSignedUrl(o.web_proof, 300).then(({ data, error }) => {
+    supabase.storage.from('payment-proofs').createSignedUrl(path, 300).then(({ data, error }) => {
       if (!alive) return
       if (error || !data?.signedUrl) setProblem(`Couldn't open the receipt. ${error?.message ?? ''}`)
       else setUrl(data.signedUrl)
     })
     return () => { alive = false }
-  }, [o.web_proof])
-
-  const method = METHOD[o.web_method] ?? 'Payment'
+  }, [path])
+  if (problem) return <p className="mt-4 rounded-xl bg-tomato/8 p-4 text-center text-sm font-semibold text-tomato">{problem}</p>
+  if (!url) return <div className="skeleton mt-4 h-96 rounded-xl" aria-label="Loading the receipt" />
   return (
-    <Sheet
-      title="Check the receipt"
-      subtitle={`${receiptNo(o.sale_no)} · ${o.customer_name ?? 'Website order'} · ${method}`}
-      onClose={onClose}
-      wide
-      footer={
-        <div className="flex flex-col gap-2 sm:flex-row-reverse">
-          <button type="button" onClick={onConfirm} disabled={!url} className={`${BTN.primary} h-12 flex-1 text-base`}>
-            <BadgeCheck className="size-5" aria-hidden="true" /> Payment received, confirm
-          </button>
-          <button type="button" onClick={onClose} className={`${BTN.quiet} h-12`}>Not yet</button>
-        </div>
-      }
-    >
-      <dl className="grid grid-cols-2 gap-3 rounded-xl bg-paper p-4 ring-1 ring-parchment">
-        <div className="col-span-2">
-          <dt className="text-xs font-semibold tracking-wide text-bean uppercase">Amount the guest should have sent</dt>
-          <dd className="tabular mt-0.5 font-display text-4xl font-semibold text-teal-deep">{o.web_total != null ? cents(o.web_total) : '—'}</dd>
-        </div>
-        <div>
-          <dt className="text-xs font-semibold tracking-wide text-bean uppercase">Method</dt>
-          <dd className="font-semibold">{method}</dd>
-        </div>
-        <div>
-          <dt className="text-xs font-semibold tracking-wide text-bean uppercase">Ordered</dt>
-          <dd className="font-semibold">{o.web_placed_at ? time(o.web_placed_at) : '—'}</dd>
-        </div>
-        <div className="col-span-2">
-          <dt className="text-xs font-semibold tracking-wide text-bean uppercase">Website reference</dt>
-          <dd className="font-mono text-sm font-semibold">{o.web_ref}</dd>
-        </div>
-      </dl>
-      <p className="mt-4 text-sm text-bean">
-        Match the <b className="text-espresso">amount</b>, the <b className="text-espresso">date and time</b>, and the <b className="text-espresso">reference number</b> on the receipt against your {method === 'GCash' ? 'GCash app' : 'bank app'} before confirming. The guest's tracking page updates as soon as you confirm.
-      </p>
-      <div className="mt-4 overflow-hidden rounded-xl bg-roast/5 ring-1 ring-parchment">
-        {problem ? (
-          <p className="p-6 text-center text-sm font-semibold text-tomato">{problem}</p>
-        ) : url ? (
-          <a href={url} target="_blank" rel="noreferrer" title="Open full size">
-            <img src={url} alt={`Receipt for ${o.web_ref}`} className="mx-auto max-h-[70vh] w-auto" />
-          </a>
-        ) : (
-          <div className="skeleton h-96" aria-label="Loading the receipt" />
-        )}
-      </div>
-      {url && (
-        <a href={url} target="_blank" rel="noreferrer" className="mt-2 inline-flex items-center gap-1.5 text-sm font-semibold text-teal-deep underline underline-offset-2">
-          <ExternalLink className="size-4" aria-hidden="true" /> Open full size
-        </a>
-      )}
-    </Sheet>
+    <>
+      <a href={url} target="_blank" rel="noreferrer" onClick={onLoaded} className="mt-4 block overflow-hidden rounded-xl bg-roast/5 ring-1 ring-parchment">
+        {/* iPhone HEIC photos don't preview in most browsers: they can still be opened and checked */}
+        {noPreview
+          ? <span className="block p-6 text-center text-sm font-semibold text-bean">This receipt can't be previewed here. Tap to open it.</span>
+          : <img src={url} alt={`Receipt for ${webRef}`} onLoad={onLoaded} onError={() => setNoPreview(true)} className="mx-auto max-h-[70vh] w-auto" />}
+      </a>
+      <a href={url} target="_blank" rel="noreferrer" onClick={onLoaded} className="mt-2 inline-flex items-center gap-1.5 text-sm font-semibold text-teal-deep underline underline-offset-2">
+        <ExternalLink className="size-4" aria-hidden="true" /> Open full size
+      </a>
+    </>
   )
 }

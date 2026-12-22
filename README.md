@@ -70,7 +70,13 @@ Adding logins and resetting passwords need the server function, so they only wor
 3. Redeploy. Each person taps **Turn on notifications** on each device (iPhone/iPad: install first via Share › Add to Home Screen, then turn them on from the installed app). A test notification arrives straight away.
 4. Website pre-orders: add the `orders` webhook in [integrations/website/README.md](integrations/website/README.md) › Setup, step 3.
 
-Who gets what: admin updates go to everyone they're for (staff and managers, or managers only); new bookings go to managers and admins.
+**New website orders** also alert inside the open dashboard, on every page: three chimes and a red banner that stays until someone taps **Got it**. One tap clears it on every device, and the order card says who it was. Counter orders make no sound.
+
+- On a project from before this, run `supabase/migrations/20261222000000_order_alerts.sql` in the SQL Editor **before** deploying.
+- Leave the counter tablet open on the dashboard, awake and with the volume up. Browsers block sound until the page is tapped once after opening; a bar at the bottom says so.
+- A locked phone or closed app can't chime. That's what the push notification is for; its sound follows the phone's own settings.
+
+Who gets what: website orders go to everyone; admin updates go to everyone they're for (staff and managers, or managers only); new bookings go to managers and admins.
 
 ## Day to day
 
