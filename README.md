@@ -15,7 +15,7 @@ The register, sales log, inventory and analytics follow CourageD POS; bookings f
 | Bookings: add, confirm, check in/out, take payments, guest details | ✓ | ✓ | ✓ |
 | Bookings: change room/dates/price, cancel; edit rooms | | ✓ | ✓ |
 | Analytics (cafe + rooms) | | ✓ | ✓ |
-| Order board: mark orders done | ✓ | ✓ | ✓ |
+| Order board: mark orders done, check receipts, confirm payments, deny orders | ✓ | ✓ | ✓ |
 | Schedule: see the roster | ✓ | ✓ | ✓ |
 | Schedule: add and change shifts | | ✓ | ✓ |
 | Updates: read | ✓ (for everyone) | ✓ | ✓ |
@@ -80,6 +80,7 @@ Who gets what: website orders go to everyone; admin updates go to everyone they'
 
 ## Day to day
 
+- **Denying an order**: on the order board, tap **Deny** and pick a reason. It's final: the sale is voided, stock goes back, and the order moves to *Denied today* with who did it. A website guest sees the reason and the note on their tracking page, but isn't messaged, and refunds are arranged by hand. An order already marked done has to go back to preparing first. Needs `supabase/migrations/20261222020000_deny_orders.sql`.
 - **Menu**: the printed menu is loaded as "made to order" items. Set each item's **food cost** (Inventory › Edit) so Analytics shows real profit; until then profit equals sales. Drink and food options (flavour, waffle or pancake) go in the order's kitchen note; paid extras are the Add-ons items.
 - **Stock**: add supplies (beans, milk, cups; any unit, decimals allowed) and ready-to-sell goods (bottled drinks), then Receive the opening stock. Ready-to-sell goods come off stock when sold and go back when a sale is voided. Supplies are counted, not sold.
 - **Rooms**: the two website placeholders (Sample Room A/B) are loaded. Managers rename them and set real rates under Bookings › Rooms. Keep the room ids the same as the website's `src/data/rooms.js`.
