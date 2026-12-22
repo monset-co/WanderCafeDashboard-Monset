@@ -3,12 +3,9 @@ import { makeVapidKeys } from '../server/push.js'
 
 const { publicKey, privateKey } = await makeVapidKeys()
 console.log(`
-Cloudflare › your Worker › Settings:
-
-  Build › Variables and secrets (the app needs the public key):
-    VITE_VAPID_PUBLIC_KEY = ${publicKey}
-
-  Variables and Secrets (the running Worker):
+wrangler.jsonc › vars (the app and the Worker both read it from there):
     VAPID_PUBLIC_KEY  = ${publicKey}
+
+Cloudflare › your Worker › Settings › Variables and Secrets:
     VAPID_PRIVATE_KEY = ${privateKey}      <- add as a Secret
 `)
