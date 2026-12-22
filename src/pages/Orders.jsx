@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
-import { BadgeCheck, Bike, CalendarClock, Check, ChevronDown, Clock, ExternalLink, Hourglass, NotebookPen, ReceiptText, RotateCcw, UserRound, Wallet } from 'lucide-react'
+import { BadgeCheck, Ban, Bike, CalendarClock, Check, ChevronDown, Clock, ExternalLink, NotebookPen, ReceiptText, RotateCcw, UserRound, Wallet } from 'lucide-react'
 import { Link } from 'react-router'
 import { LatestUpdate } from '../components/LatestUpdate.jsx'
 import { supabase } from '../lib/supabase.js'
 import { cents, fmtDateTime, money, ORDER_TYPE, ORDER_TYPES, receiptNo } from '../lib/util.js'
-import { useAuth } from '../auth.jsx'
-import { BTN, CARD, Chips, PageHeader, Problem, Sheet, useToast } from '../components/ui.jsx'
+import { BTN, CARD, Chips, FIELD, LABEL, PageHeader, Problem, Sheet, Submit, useToast } from '../components/ui.jsx'
 import { TYPE_ICON } from './Register.jsx'
 import { readyText, WebDetails } from '../components/WebOrder.jsx'
 
@@ -18,8 +17,9 @@ const wait = (m) => (m >= 25 ? ['bg-tomato/10 text-tomato', `${m} min`] : m >= 1
 // The kitchen and counter's board: every order rung up today, preparing until someone taps Done.
 export default function Orders() {
   const notify = useToast()
-  const { isManager } = useAuth()
   const [openId, setOpenId] = useState(null) // the order whose details are open
+  const [denyId, setDenyId] = useState(null) // the order being denied
+  const [denied, setDenied] = useState([]) // denied today
   const [orders, setOrders] = useState(null)
   const [upcoming, setUpcoming] = useState([]) // website pre-orders for a later date
   const [error, setError] = useState(null)
@@ -28,12 +28,13 @@ export default function Orders() {
 
   const saving = useRef(0) // a poll that lands mid-save would flash the card back
   const load = useCallback(async () => {
-    const [{ data, error }, later] = await Promise.all([supabase.rpc('order_board'), supabase.rpc('upcoming_web_orders')])
+    const [{ data, error }, later, no] = await Promise.all([supabase.rpc('order_board'), supabase.rpc('upcoming_web_orders'), supabase.rpc('denied_orders')])
     if (saving.current) return
     if (error) return setError(error.message)
     setError(null)
     setOrders(data)
     if (!later.error) setUpcoming(later.data ?? [])
+    if (!no.error) setDenied(no.data ?? [])
   }, [])
   // ponytail: polls every 5s (staff can't receive each other's sales over realtime, RLS); fine for one cafe.
   useEffect(() => {
@@ -78,7 +79,20 @@ export default function Orders() {
   const setDispatched = (o, out) =>
     webAction(o, { dispatched_at: out ? new Date().toISOString() : null }, 'set_web_dispatched', { p_sale_id: o.id, p_out: out }, out ? `${receiptNo(o.sale_no)} out for delivery` : null)
 
-  const opened = openId && [...(orders ?? []), ...upcoming].find((o) => o.id === openId)
+  // Not optimistic: it can't be undone, so the form waits for the answer. Returns an error message or null.
+  const deny = async (o, reason, note) => {
+    const { error } = await supabase.rpc('deny_order', { p_sale_id: o.id, p_reason: reason, p_note: note })
+    if (error) return error.message
+    setDenyId(null)
+    notify(`${receiptNo(o.sale_no)} denied`)
+    load()
+    return null
+  }
+  const startDeny = (id) => (setOpenId(null), setDenyId(id))
+
+  const find = (id) => id && [...(orders ?? []), ...upcoming].find((o) => o.id === id)
+  const opened = find(openId)
+  const denying = find(denyId)
   const list = (orders ?? []).filter((o) => type === 'all' || o.order_type === type)
   const preparing = list.filter((o) => o.order_status === 'preparing').sort((a, b) => a.sold_at.localeCompare(b.sold_at))
   const done = list.filter((o) => o.order_status === 'completed').sort((a, b) => (b.completed_at ?? '').localeCompare(a.completed_at ?? ''))
@@ -109,7 +123,7 @@ export default function Orders() {
           <motion.ul layout className="grid gap-3 sm:grid-cols-2">
             <AnimatePresence mode="popLayout" initial={false}>
               {preparing.map((o) => (
-                <OrderCard key={o.id} o={o} canVerify={isManager} onDone={() => setStatus(o, 'completed')} onOpen={() => setOpenId(o.id)} onDispatch={(out) => setDispatched(o, out)} />
+                <OrderCard key={o.id} o={o} onDeny={() => startDeny(o.id)} onDone={() => setStatus(o, 'completed')} onOpen={() => setOpenId(o.id)} onDispatch={(out) => setDispatched(o, out)} />
               ))}
             </AnimatePresence>
           </motion.ul>
@@ -125,19 +139,21 @@ export default function Orders() {
               {done.map((o) => <DoneCard key={o.id} o={o} onOpen={() => setOpenId(o.id)} onUndo={() => setStatus(o, 'preparing')} />)}
             </AnimatePresence>
           </motion.ul>
+          <Denied list={denied.filter((o) => type === 'all' || o.order_type === type)} />
         </section>
       </div>
-      {upcoming.length > 0 && <Upcoming list={upcoming} onOpen={setOpenId} />}
+      {upcoming.length > 0 && <Upcoming list={upcoming} onOpen={setOpenId} onDeny={startDeny} />}
       <AnimatePresence>
         {opened && (
           <OrderSheet
             key={opened.id}
             o={opened}
-            canVerify={isManager}
             onClose={() => setOpenId(null)}
+            onDeny={() => startDeny(opened.id)}
             onConfirm={() => (verifyPayment(opened), setOpenId(null))}
           />
         )}
+        {denying && <DenySheet key={`deny-${denying.id}`} o={denying} onClose={() => setDenyId(null)} onDeny={(reason, note) => deny(denying, reason, note)} />}
       </AnimatePresence>
     </main>
   )
@@ -162,7 +178,7 @@ const openCard = (onOpen) => (e) => !e.target.closest('button, a') && onOpen()
 const OPENABLE = 'cursor-pointer transition-shadow hover:shadow-md'
 
 // Website orders: how it's paid, and (delivery) whether the rider has left
-function WebStatus({ o, canVerify, onCheck, onDispatch }) {
+function WebStatus({ o, onCheck, onDispatch }) {
   if (!o.web_payment) return null
   const delivery = o.web_mode === 'delivery'
   return (
@@ -172,15 +188,9 @@ function WebStatus({ o, canVerify, onCheck, onDispatch }) {
           <span className="inline-flex flex-1 items-center gap-1.5 text-sm font-bold text-honey">
             <Wallet className="size-4" aria-hidden="true" /> {METHOD[o.web_method] ?? 'Payment'} to verify
           </span>
-          {canVerify ? (
-            <button type="button" onClick={onCheck} className={`${BTN.quiet} h-9 text-sm`}>
-              <ReceiptText className="size-4 text-teal-deep" aria-hidden="true" /> Check receipt
-            </button>
-          ) : (
-            <span className="inline-flex items-center gap-1 text-xs font-semibold text-honey/90">
-              <Hourglass className="size-3.5" aria-hidden="true" /> Owner confirms
-            </span>
-          )}
+          <button type="button" onClick={onCheck} className={`${BTN.quiet} h-9 text-sm`}>
+            <ReceiptText className="size-4 text-teal-deep" aria-hidden="true" /> Check receipt
+          </button>
         </div>
       ) : (
         <p className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold ${o.web_payment === 'paid' ? 'bg-leaf/12 text-leaf' : 'bg-parchment/70 text-bean'}`}>
@@ -211,7 +221,7 @@ function Seen({ o }) {
   return o.web_seen_by ? <p className="mt-1 text-xs text-bean">Seen by {o.web_seen_by}</p> : null
 }
 
-function OrderCard({ o, canVerify, onDone, onOpen, onDispatch }) {
+function OrderCard({ o, onDone, onOpen, onDeny, onDispatch }) {
   const m = mins(o.sold_at)
   const [tone, label] = wait(m)
   const isNew = o.web_seen === false && Boolean(o.web_ref) // a website order nobody has acknowledged
@@ -264,10 +274,15 @@ function OrderCard({ o, canVerify, onDone, onOpen, onDispatch }) {
       ) : (
         o.note && <Note text={o.note} />
       )}
-      <WebStatus o={o} canVerify={canVerify} onCheck={onOpen} onDispatch={onDispatch} />
-      <button type="button" onClick={onDone} className={`${BTN.primary} mt-4 h-12 w-full text-base`}>
-        <Check className="size-5" aria-hidden="true" /> Done
-      </button>
+      <WebStatus o={o} onCheck={onOpen} onDispatch={onDispatch} />
+      <div className="mt-4 flex gap-2">
+        <button type="button" onClick={onDeny} aria-label={`Deny order ${receiptNo(o.sale_no)}`} className={`${BTN.quiet} h-12 text-tomato`}>
+          <Ban className="size-4" aria-hidden="true" /> Deny
+        </button>
+        <button type="button" onClick={onDone} className={`${BTN.primary} h-12 flex-1 text-base`}>
+          <Check className="size-5" aria-hidden="true" /> Done
+        </button>
+      </div>
     </motion.li>
   )
 }
@@ -292,7 +307,7 @@ function Note({ text }) {
 }
 
 // Website pre-orders for a later date: they join the board on their day; until then, here for planning.
-function Upcoming({ list, onOpen }) {
+function Upcoming({ list, onOpen, onDeny }) {
   const [open, setOpen] = useState(true)
   return (
     <section aria-labelledby="col-later" className="mt-8">
@@ -326,9 +341,14 @@ function Upcoming({ list, onOpen }) {
               <div className="mt-3">
                 <WebDetails showWhen={false} o={{ mode: o.web_mode, phone: o.web_phone, notes: o.web_notes, address: o.web_address, lat: o.web_lat, lng: o.web_lng }} />
               </div>
-              <p className={`mt-3 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold ${o.web_payment === 'paid' ? 'bg-leaf/12 text-leaf' : 'bg-honey/10 text-honey'}`}>
+              <div className="mt-3 flex items-center justify-between gap-2">
+              <p className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold ${o.web_payment === 'paid' ? 'bg-leaf/12 text-leaf' : 'bg-honey/10 text-honey'}`}>
                 <Wallet className="size-3.5" aria-hidden="true" /> {o.web_payment === 'paid' ? `Paid · ${METHOD[o.web_method] ?? 'online'}` : `${METHOD[o.web_method] ?? 'Payment'} to verify`}
               </p>
+              <button type="button" onClick={() => onDeny(o.id)} aria-label={`Deny order ${receiptNo(o.sale_no)}`} className={`${BTN.quiet} h-9 px-3 text-sm text-tomato`}>
+                <Ban className="size-4" aria-hidden="true" /> Deny
+              </button>
+              </div>
             </li>
           ))}
         </ul>
@@ -364,9 +384,89 @@ function DoneCard({ o, onOpen, onUndo }) {
   )
 }
 
-// Everything about one order: items, total, the guest's details and (website orders) the payment. Managers and
-// admins also see the guest's receipt screenshot, before and after confirming it.
-function OrderSheet({ o, canVerify, onClose, onConfirm }) {
+// Orders denied today: why, and by whom. They stay in Sales as voided.
+function Denied({ list }) {
+  if (!list.length) return null
+  return (
+    <div className="mt-6">
+      <h2 className="mb-3 flex items-baseline gap-2 font-display text-xl font-semibold tracking-[-0.01em]">
+        Denied today <span className="tabular font-sans text-base font-bold text-bean">{list.length}</span>
+      </h2>
+      <ul className="grid gap-2">
+        {list.map((o) => (
+          <li key={o.id} className={`${CARD} flex items-start gap-3 px-4 py-3`}>
+            <span className="grid size-8 shrink-0 place-items-center rounded-full bg-tomato/10 text-tomato"><Ban className="size-4" aria-hidden="true" /></span>
+            <div className="min-w-0">
+              <p className="text-sm font-bold"><span className="tabular">{receiptNo(o.sale_no)}</span>{o.customer_name ? ` · ${o.customer_name}` : ''}</p>
+              <p className="text-sm break-words">{o.reason}</p>
+              <p className="tabular text-xs text-bean">{time(o.denied_at)} · {o.denied_by ?? 'Unknown'}</p>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
+const WEB_REASONS = ['Receipt image is invalid or unreadable', 'Amount is wrong', 'Payment not received', 'Item sold out', "Can't deliver to that location", 'Duplicate order', 'Other']
+const COUNTER_REASONS = ['Rung up twice', 'Wrong order', 'Customer cancelled', 'Item not available', 'Other']
+
+// Why the order can't go ahead. A website guest reads the reason and the note on their tracking page.
+function DenySheet({ o, onClose, onDeny }) {
+  const web = Boolean(o.web_ref)
+  const [reason, setReason] = useState('')
+  const [note, setNote] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState(null)
+  const submit = async (e) => {
+    e.preventDefault()
+    if (!reason) return setErr('Pick a reason.')
+    if (reason === 'Other' && !note.trim()) return setErr('Write what is wrong with the order.')
+    setBusy(true)
+    setErr(null)
+    const problem = await onDeny(reason, note.trim())
+    if (problem) (setErr(problem), setBusy(false)) // on success the sheet closes
+  }
+  return (
+    <Sheet title={`Deny order ${receiptNo(o.sale_no)}`} subtitle={[o.customer_name, o.total != null && money(o.total), web && 'Website'].filter(Boolean).join(' · ')} onClose={onClose}>
+      <form onSubmit={submit} className="space-y-5">
+        {o.web_payment === 'paid' && (
+          <p className="rounded-xl bg-honey/10 p-4 text-sm font-semibold text-honey">This payment was already confirmed. The dashboard doesn't send refunds, so arrange it with the guest yourself.</p>
+        )}
+        <fieldset>
+          <legend className={LABEL}>What's wrong?</legend>
+          <div className="mt-2 grid gap-2">
+            {(web ? WEB_REASONS : COUNTER_REASONS).map((r) => (
+              <label key={r} className="flex min-h-12 cursor-pointer items-center gap-3 rounded-lg bg-paper px-4 py-2 font-semibold ring-1 ring-parchment has-checked:bg-tomato/8 has-checked:ring-2 has-checked:ring-tomato">
+                <input type="radio" name="reason" value={r} checked={reason === r} onChange={() => (setReason(r), setErr(null))} className="size-4 accent-tomato" /> {r}
+              </label>
+            ))}
+          </div>
+        </fieldset>
+        <label className={LABEL}>
+          Note{reason === 'Other' ? '' : ' (optional)'}
+          <textarea
+            value={note} onChange={(e) => setNote(e.target.value)} maxLength={300} rows={3}
+            placeholder={web ? 'e.g. We received ₱200, but the total is ₱315.' : ''}
+            className={`${FIELD} mt-1.5 h-auto py-2.5`}
+          />
+          {web && <span className="mt-1.5 block font-bold text-tomato">The guest will see this and the reason.</span>}
+        </label>
+        {err && <Problem>{err}</Problem>}
+        <div>
+          <Submit busy={busy} tone="danger">
+            {!busy && <Ban className="size-5" aria-hidden="true" />} Deny order {receiptNo(o.sale_no)}
+          </Submit>
+          <p className="mt-2 text-center text-sm text-bean">This can't be undone. The order leaves the board and the sales totals.</p>
+        </div>
+      </form>
+    </Sheet>
+  )
+}
+
+// Everything about one order: items, total, the guest's details and (website orders) the payment, with the
+// guest's receipt screenshot, before and after confirming it.
+function OrderSheet({ o, onClose, onConfirm, onDeny }) {
   const [loaded, setLoaded] = useState(false) // the receipt has actually shown (or can be opened)
   const method = METHOD[o.web_method] ?? 'Payment'
   const web = Boolean(o.web_ref)
@@ -379,12 +479,16 @@ function OrderSheet({ o, canVerify, onClose, onConfirm }) {
       onClose={onClose}
       wide
       footer={
-        toVerify && canVerify && (
+        o.order_status !== 'completed' && ( // pre-orders carry no order_status: they're always still open
           <div className="flex flex-col gap-2 sm:flex-row-reverse">
-            <button type="button" onClick={onConfirm} disabled={!loaded} className={`${BTN.primary} h-12 flex-1 text-base`}>
-              <BadgeCheck className="size-5" aria-hidden="true" /> Payment received, confirm
+            {toVerify && (
+              <button type="button" onClick={onConfirm} disabled={!loaded} className={`${BTN.primary} h-12 flex-1 text-base`}>
+                <BadgeCheck className="size-5" aria-hidden="true" /> Payment received, confirm
+              </button>
+            )}
+            <button type="button" onClick={onDeny} className={`${BTN.quiet} h-12 text-tomato ${toVerify ? '' : 'flex-1'}`}>
+              <Ban className="size-5" aria-hidden="true" /> Deny order
             </button>
-            <button type="button" onClick={onClose} className={`${BTN.quiet} h-12`}>Not yet</button>
           </div>
         )
       }
@@ -415,15 +519,13 @@ function OrderSheet({ o, canVerify, onClose, onConfirm }) {
 
       {web && (
         // first while it needs checking, so nobody confirms without seeing the receipt
-        <section className={`${CARD} p-5 ${toVerify && canVerify ? 'order-first' : ''}`} aria-labelledby="pay-h">
+        <section className={`${CARD} p-5 ${toVerify ? 'order-first' : ''}`} aria-labelledby="pay-h">
           <div className="flex items-center justify-between gap-3">
             <h3 id="pay-h" className="font-bold">{method}</h3>
             <span className={`rounded-full px-2.5 py-1 text-xs font-bold ${o.web_payment === 'paid' ? 'bg-leaf/12 text-leaf' : 'bg-honey/10 text-honey'}`}>
               {o.web_payment === 'paid' ? 'Paid' : o.web_payment === 'cash' ? 'Collect payment' : 'To verify'}
             </span>
           </div>
-          {canVerify ? (
-            <>
               {o.web_total != null && <p className="mt-3 text-sm text-bean">Amount the guest should have sent <b className="tabular block font-display text-4xl font-semibold text-teal-deep">{cents(o.web_total)}</b></p>}
               {toVerify && (
                 <p className="mt-3 text-sm text-bean">
@@ -431,10 +533,6 @@ function OrderSheet({ o, canVerify, onClose, onConfirm }) {
                 </p>
               )}
               {o.web_payment !== 'cash' && <Receipt path={o.web_proof} webRef={o.web_ref} onLoaded={() => setLoaded(true)} />}
-            </>
-          ) : (
-            <p className="mt-2 text-sm text-bean">Only the owner and managers can see payment receipts.</p>
-          )}
         </section>
       )}
       </div>

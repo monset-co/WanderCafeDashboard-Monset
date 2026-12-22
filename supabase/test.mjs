@@ -238,7 +238,7 @@ assert.ok(!(await as(S, 'select order_board() as b'))[0].b.some((o) => o.id === 
 // pre-orders carry what the details sheet shows; the receipt and amount only for managers
 await db.query(`update orders set proof_path = 'WDO-T2.jpg' where ref = 'WDO-T2'`)
 const up = async (uid) => (await as(uid, 'select upcoming_web_orders() as u'))[0].u.find((o) => o.id === later)
-assert.deepEqual([(await up(M)).web_proof, (await up(M)).web_total, (await up(S)).web_proof, (await up(S)).web_total], ['WDO-T2.jpg', 13000, null, null]); ok('managers can open a pre-order\'s receipt; staff cannot')
+assert.deepEqual([(await up(M)).web_proof, (await up(M)).web_total, (await up(S)).web_proof, (await up(S)).web_total], ['WDO-T2.jpg', 13000, 'WDO-T2.jpg', 13000]); ok('anyone on shift can open a pre-order\'s receipt')
 
 // the new-order alert
 const alerts = async (uid = S) => (await as(uid, 'select new_web_orders() as a'))[0].a
@@ -268,6 +268,46 @@ await db.exec('rollback')
 
 await db.query(`insert into orders (ref, items, total, mode, ready_date, ready_time, name, email, phone) values ('WDO-T3', $1, 100, 'pickup', $2, '10:00', 'Nobody', 'n@x.ph', '0917')`, [JSON.stringify([{ code: 'ZZ98', label: 'Ghost', qty: 1 }]), todayPH])
 await assert.rejects(asWebsite(`select record_web_order('WDO-T3')`), /no items the POS knows/); ok('an order with nothing the POS knows is refused loudly (PayMongo retries)')
+
+// ---- denying orders ----
+const webOrder = async (ref, date = todayPH) => {
+  await db.query(`insert into orders (ref, items, total, mode, ready_date, ready_time, name, email, phone, proof_path) values ($1, $2, 13000, 'pickup', $3, '23:59', 'Dee', 'd@x.ph', '0917', 'r.jpg')`, [ref, JSON.stringify([{ code: 'CF04', label: 'Latte', unit: 130, qty: 1 }]), date])
+  return (await asWebsite(`select record_web_order($1, null, 'gcash', false) as id`, [ref]))[0].id
+}
+const d1 = await webOrder('WDO-D1')
+const dCard = (await as(S, 'select order_board() as b'))[0].b.find((o) => o.id === d1)
+assert.deepEqual([dCard.web_proof, dCard.web_total, dCard.web_payment], ['r.jpg', 13000, 'to_verify'])
+await db.query(`insert into storage.objects (bucket_id, name) values ('payment-proofs', 'r.jpg')`); await db.exec('grant usage on schema storage to authenticated; grant select on storage.objects to authenticated')
+assert.equal((await as(S, `select * from storage.objects where bucket_id = 'payment-proofs'`)).length, 1)
+assert.equal((await as(X, `select * from storage.objects where bucket_id = 'payment-proofs'`)).length, 0); ok('staff can open receipts; inactive users cannot')
+await fails(X, `select deny_order($1, 'Amount is wrong')`, /Not authorized/, [d1]); await fails(X, 'select denied_orders()', /Not authorized/); await fails(X, `select verify_web_payment($1)`, /Not authorized/, [d1])
+await fails(S, `select void_sale_core($1, 'x')`, /permission denied/, [d1]); await fails(S, `select void_sale($1, 'x')`, /Only a manager/, [d1]); await fails(S, `select sales_report(${today}, ${today})`, /./); ok('staff still cannot void in Sales or open analytics')
+await fails(S, `select deny_order($1, ' ')`, /Pick a reason/, [d1]); await fails(S, `select deny_order($1, 'Other', ' ')`, /Write what is wrong/, [d1]); await fails(S, `select deny_order($1, 'Other', $2)`, /under 300/, [d1, 'x'.repeat(301)]); ok('denying needs a reason, and a note for Other')
+const revenue = async () => Number((await one(`select coalesce(sum(total), 0) t from sales where status = 'completed'`)).t)
+const before = await revenue()
+await as(S, `select deny_order($1, 'Amount is wrong', 'We got P100')`, [d1])
+const dRow = await one(`select o.status, o.denied_reason, o.denied_note, o.denied_at is not null as at, s.status as sale, s.void_reason, s.voided_by from orders o join sales s on s.id = o.sale_id where o.ref = 'WDO-D1'`)
+assert.deepEqual(dRow, { status: 'cancelled', denied_reason: 'Amount is wrong', denied_note: 'We got P100', at: true, sale: 'voided', void_reason: 'Amount is wrong: We got P100', voided_by: S }); ok('staff deny a website order; reason, note and person are kept')
+assert.equal(await revenue(), before - 130)
+assert.ok(!(await as(S, 'select order_board() as b'))[0].b.some((o) => o.id === d1)); assert.ok(!(await alerts()).some((o) => o.id === d1))
+const dl = (await as(S, 'select denied_orders() as d'))[0].d
+assert.deepEqual([dl[0].id, dl[0].reason, dl[0].denied_by], [d1, 'Amount is wrong: We got P100', 'Sam Staff']); ok('it leaves the board, alerts and totals, and joins Denied today')
+await fails(M, `select deny_order($1, 'Other', 'again')`, /already denied/, [d1]); await fails(M, 'select verify_web_payment($1)', /denied or voided/, [d1]); ok('a denied order cannot be denied again or marked paid')
+const d2 = await webOrder('WDO-D2', '2031-02-02')
+await as(S, 'select verify_web_payment($1)', [d2])
+assert.equal((await one(`select status from orders where ref = 'WDO-D2'`)).status, 'paid'); ok('staff can confirm a payment')
+await as(M, `select deny_order($1, 'Item sold out')`, [d2])
+assert.ok(!(await as(S, 'select upcoming_web_orders() as u'))[0].u.some((o) => o.id === d2)); ok('a paid pre-order can be denied too')
+const stockOf = async () => Number((await one(`select stock_qty from products where id = '${water}'`)).stock_qty)
+const s0 = await stockOf()
+const mix = await ord(S, [{ product_id: latte, qty: 1 }, { product_id: water, qty: 2 }], 'dine_in')
+assert.equal(await stockOf(), s0 - 2)
+await as(S, `select set_order_status($1, 'completed')`, [mix]); await fails(S, `select deny_order($1, 'Wrong order')`, /already done/, [mix]); await as(S, `select set_order_status($1, 'preparing')`, [mix])
+await as(S, `select deny_order($1, 'Wrong order')`, [mix]); assert.equal(await stockOf(), s0); ok('counter orders: bottled goods go back to stock once; a done order is refused')
+const d3 = await webOrder('WDO-D3'); await as(M, `select void_sale($1, 'private reason')`, [d3])
+assert.equal((await one(`select denied_reason from orders where ref = 'WDO-D3'`)).denied_reason, null)
+assert.ok(!(await as(S, 'select denied_orders() as d'))[0].d.some((o) => o.id === d3)); ok("a manager's void reason in Sales is never shown to the guest")
+await db.exec(readFileSync(new URL('migrations/20261222020000_deny_orders.sql', import.meta.url), 'utf8')); ok('the deny migration runs on top and can be repeated')
 
 await db.query(`insert into bookings (ref, room_id, check_in, check_out, guests, name, email, phone, total, deposit, source) values ('WDR-T1', 'room-b', '2030-06-01', '2030-06-03', 2, 'Web Guest', 'g@x.ph', '0917', 640000, 320000, 'web')`)
 await fails(M, `select confirm_web_booking('WDR-T1')`, /permission denied/); ok('staff cannot confirm a website payment')
