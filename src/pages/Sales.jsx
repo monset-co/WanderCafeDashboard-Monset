@@ -5,10 +5,11 @@ import { supabase } from '../lib/supabase.js'
 import { METHOD, METHODS, ORDER_TYPE, ORDER_TYPES, addDays, fmtDateTime, manilaMidnight, money, plural, receiptNo } from '../lib/util.js'
 import { BTN, Badge, CARD, EASE_OUT, Empty, FIELD, Kpis, LABEL, PageHeader, Problem, RangePicker, Sheet, SkeletonRows, Submit, presets } from '../components/ui.jsx'
 import { useAuth } from '../auth.jsx'
+import { WebDetails } from '../components/WebOrder.jsx'
 
 const PAGE = 50
 const SELECT = 'h-11 rounded-lg bg-paper px-3 text-sm font-semibold ring-1 ring-parchment outline-none focus:ring-2 focus:ring-teal-deep disabled:opacity-50'
-const COLS = 'id, sale_no, sold_at, order_type, order_status, payment_method, payment_ref, subtotal, discount, total, amount_tendered, change_due, customer_name, note, status, voided_at, voided_by, void_reason, staff_id, sale_items(product_name, qty, unit_price, line_total)'
+const COLS = 'id, sale_no, sold_at, order_type, order_status, payment_method, payment_ref, subtotal, discount, total, amount_tendered, change_due, customer_name, note, source, web_ref, status, voided_at, voided_by, void_reason, staff_id, sale_items(product_name, qty, unit_price, line_total)'
 
 export default function Sales() {
   const { isManager } = useAuth() // staff only ever receive their own receipts (sales read policy)
@@ -262,6 +263,14 @@ function ReceiptSheet({ r, names, canVoid, onClose, onVoided }) {
   const [reason, setReason] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState(null)
+  // website sales: the order behind it (phone, notes, delivery), laid out instead of one long note
+  const [web, setWeb] = useState(null)
+  useEffect(() => {
+    if (r.source !== 'web') return
+    let alive = true
+    supabase.rpc('web_order_info', { p_sale_id: r.id }).then(({ data }) => alive && setWeb(data))
+    return () => { alive = false }
+  }, [r.id, r.source])
 
   const voidSale = async (e) => {
     e.preventDefault()
@@ -315,10 +324,29 @@ function ReceiptSheet({ r, names, canVoid, onClose, onVoided }) {
               <Line k="Change given" v={money(r.change_due ?? 0)} />
             </>
           )}
-          {r.customer_name && <Line k="Name / table" v={r.customer_name} />}
-          {r.note && <Line k="Kitchen note" v={r.note} />}
+          {r.customer_name && <Line k={r.source === 'web' ? 'Guest' : 'Name / table'} v={r.customer_name} />}
+          {r.note && !web && <NoteLine note={r.note} />}
         </dl>
       </div>
+
+      {web && (
+        <section aria-labelledby="web-order" className={`${CARD} mt-4 p-5`}>
+          <h3 id="web-order" className="flex items-baseline justify-between gap-3 text-base font-bold">
+            Website order <span className="font-mono text-xs font-semibold text-bean">{web.ref}</span>
+          </h3>
+          <dl className="tabular mt-3 space-y-1.5 text-sm">
+            <Line k="Type" v={{ pickup: 'Pickup', 'dine-in': 'Dine-in', delivery: 'Delivery' }[web.mode] ?? web.mode} />
+            <Line k="Payment" v={`${{ gcash: 'GCash', bank_transfer: 'Bank transfer' }[web.method] ?? web.method ?? 'Online'} · ${web.payment === 'paid' ? 'confirmed' : 'not confirmed yet'}`} />
+            <Line k="Ordered" v={fmtDateTime(web.placed_at)} />
+            {web.email && <Line k="Email" v={web.email} />}
+          </dl>
+          <div className="mt-4 border-t border-dashed border-parchment pt-4">
+            <WebDetails o={web} />
+          </div>
+          {/* anything the POS flagged (price mismatch, items it doesn't know) beyond the guest's own note */}
+          {r.note && r.note !== web.notes && <div className="mt-4"><NoteLine note={r.note} /></div>}
+        </section>
+      )}
 
       {canVoid && !voided && (
         <form onSubmit={voidSale} className="mt-6 space-y-3 rounded-xl p-5 ring-1 ring-tomato/30">
@@ -335,6 +363,31 @@ function ReceiptSheet({ r, names, canVoid, onClose, onVoided }) {
         </form>
       )}
     </Sheet>
+  )
+}
+
+// The sale's note. Older website orders packed everything into it with " · ": list those parts one per line.
+function NoteLine({ note }) {
+  const parts = note.split(' · ').map((x) => x.trim()).filter(Boolean)
+  if (parts.length < 2) return <Line k="Kitchen note" v={note} />
+  return (
+    <div className="text-bean">
+      <dt>Kitchen note</dt>
+      <dd className="mt-1.5">
+        <ul className="space-y-1 rounded-lg bg-parchment/40 px-3 py-2.5 text-espresso">
+          {parts.map((p, i) => (
+            <li key={i} className="flex gap-2 break-words">
+              <span className="text-bean" aria-hidden="true">•</span>
+              {/^https?:\/\//.test(p.split(': ').pop()) ? (
+                <span>{p.split(': ')[0]}: <a href={p.split(': ').slice(1).join(': ')} target="_blank" rel="noreferrer" className="font-semibold text-teal-deep underline underline-offset-2">open</a></span>
+              ) : (
+                <span>{p}</span>
+              )}
+            </li>
+          ))}
+        </ul>
+      </dd>
+    </div>
   )
 }
 

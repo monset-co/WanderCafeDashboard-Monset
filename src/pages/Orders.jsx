@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
-import { BadgeCheck, Bike, Check, Clock, ExternalLink, Hourglass, NotebookPen, ReceiptText, RotateCcw, UserRound, Wallet } from 'lucide-react'
+import { BadgeCheck, Bike, CalendarClock, Check, ChevronDown, Clock, ExternalLink, Hourglass, NotebookPen, ReceiptText, RotateCcw, UserRound, Wallet } from 'lucide-react'
 import { Link } from 'react-router'
 import { LatestUpdate } from '../components/LatestUpdate.jsx'
 import { supabase } from '../lib/supabase.js'
-import { cents, ORDER_TYPE, ORDER_TYPES, receiptNo } from '../lib/util.js'
+import { cents, money, ORDER_TYPE, ORDER_TYPES, receiptNo } from '../lib/util.js'
 import { useAuth } from '../auth.jsx'
 import { BTN, CARD, Chips, PageHeader, Problem, Sheet, useToast } from '../components/ui.jsx'
 import { TYPE_ICON } from './Register.jsx'
+import { readyText, WebDetails } from '../components/WebOrder.jsx'
 
 const time = (t) => new Date(t).toLocaleTimeString('en-PH', { timeZone: 'Asia/Manila', hour: 'numeric', minute: '2-digit' })
 const mins = (from, to = Date.now()) => Math.max(0, Math.floor((new Date(to) - new Date(from)) / 60000))
@@ -20,17 +21,19 @@ export default function Orders() {
   const { isManager } = useAuth()
   const [checking, setChecking] = useState(null) // the website order whose receipt is open
   const [orders, setOrders] = useState(null)
+  const [upcoming, setUpcoming] = useState([]) // website pre-orders for a later date
   const [error, setError] = useState(null)
   const [type, setType] = useState('all')
   const [, tick] = useState(0)
 
   const saving = useRef(0) // a poll that lands mid-save would flash the card back
   const load = useCallback(async () => {
-    const { data, error } = await supabase.rpc('order_board')
+    const [{ data, error }, later] = await Promise.all([supabase.rpc('order_board'), supabase.rpc('upcoming_web_orders')])
     if (saving.current) return
     if (error) return setError(error.message)
     setError(null)
     setOrders(data)
+    if (!later.error) setUpcoming(later.data ?? [])
   }, [])
   // ponytail: polls every 5s (staff can't receive each other's sales over realtime, RLS); fine for one cafe.
   useEffect(() => {
@@ -122,6 +125,7 @@ export default function Orders() {
           </motion.ul>
         </section>
       </div>
+      {upcoming.length > 0 && <Upcoming list={upcoming} />}
       <AnimatePresence>
         {checking && (
           <ReceiptSheet
@@ -147,8 +151,7 @@ function TypeTag({ type }) {
   )
 }
 
-const METHOD = { gcash: 'GCash', bank_transfer: 'Bank transfer', cash: 'Cash' }
-const CASH_WHEN = { delivery: 'on delivery', pickup: 'on pickup', 'dine-in': 'at the table' }
+const METHOD = { gcash: 'GCash', bank_transfer: 'Bank transfer' }
 
 // Website orders: how it's paid, and (delivery) whether the rider has left
 function WebStatus({ o, canVerify, onCheck, onDispatch }) {
@@ -174,7 +177,7 @@ function WebStatus({ o, canVerify, onCheck, onDispatch }) {
       ) : (
         <p className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold ${o.web_payment === 'paid' ? 'bg-leaf/12 text-leaf' : 'bg-parchment/70 text-bean'}`}>
           <Wallet className="size-3.5" aria-hidden="true" />
-          {o.web_payment === 'paid' ? `Paid · ${METHOD[o.web_method] ?? 'online'}` : `Cash ${CASH_WHEN[o.web_mode] ?? ''}`}
+          {o.web_payment === 'paid' ? `Paid · ${METHOD[o.web_method] ?? 'online'}` : 'Older order, collect payment'}
         </p>
       )}
       {delivery && (
@@ -210,6 +213,9 @@ function OrderCard({ o, canVerify, onDone, onCheck, onDispatch }) {
         <div>
           <p className="tabular font-display text-3xl leading-none font-semibold tracking-[-0.02em]">{receiptNo(o.sale_no)}</p>
           <p className="mt-1.5 text-xs text-bean">{time(o.sold_at)} · {o.staff_name}</p>
+          {o.total != null && (
+            <p className="tabular mt-2 text-xl leading-none font-bold text-teal-deep" aria-label={`Total ${money(o.total)}`}>{money(o.total)}</p>
+          )}
         </div>
         <div className="flex flex-col items-end gap-1.5">
           <TypeTag type={o.order_type} />
@@ -231,16 +237,84 @@ function OrderCard({ o, canVerify, onDone, onCheck, onDispatch }) {
           </li>
         ))}
       </ul>
-      {o.note && (
-        <p className="mt-3 flex items-start gap-1.5 rounded-lg bg-honey/10 px-3 py-2 text-sm font-semibold text-honey">
-          <NotebookPen className="mt-0.5 size-4 shrink-0" aria-hidden="true" /> {o.note}
-        </p>
+      {o.web_ref ? (
+        <div className="mt-3 border-t border-dashed border-parchment pt-3">
+          <WebDetails o={{ mode: o.web_mode, ready_at: o.ready_at, phone: o.web_phone, notes: o.web_notes, address: o.web_address, lat: o.web_lat, lng: o.web_lng, fee: o.web_fee }} />
+          {/* warnings the POS added (price mismatch, items not on the POS menu); the guest's note is shown above */}
+          {o.note && o.note !== o.web_notes && <Note text={o.note.replace(o.web_notes ?? '\u0000', '').replace(/^ · | · $/g, '')} />}
+        </div>
+      ) : (
+        o.note && <Note text={o.note} />
       )}
       <WebStatus o={o} canVerify={canVerify} onCheck={onCheck} onDispatch={onDispatch} />
       <button type="button" onClick={onDone} className={`${BTN.primary} mt-4 h-12 w-full text-base`}>
         <Check className="size-5" aria-hidden="true" /> Done
       </button>
     </motion.li>
+  )
+}
+
+// The sale's note. Older website orders packed everything into it with " · ": one part per line.
+function Note({ text }) {
+  if (!text) return null
+  const parts = text.split(' · ').map((x) => x.trim()).filter(Boolean)
+  return (
+    <div className="mt-3 flex items-start gap-1.5 rounded-lg bg-honey/10 px-3 py-2 text-sm font-semibold text-honey">
+      <NotebookPen className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+      {parts.length < 2 ? <p className="break-words">{text}</p> : (
+        <ul className="min-w-0 space-y-0.5">
+          {parts.map((p, i) => {
+            const url = p.match(/https?:\/\/\S+/)?.[0]
+            return <li key={i} className="break-words">{url ? <>{p.replace(url, '').replace(/:\s*$/, '')}: <a href={url} target="_blank" rel="noreferrer" className="underline underline-offset-2">open</a></> : p}</li>
+          })}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+// Website pre-orders for a later date: they join the board on their day; until then, here for planning.
+function Upcoming({ list }) {
+  const [open, setOpen] = useState(true)
+  return (
+    <section aria-labelledby="col-later" className="mt-8">
+      <button type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open} className="mb-3 flex items-baseline gap-2 text-left">
+        <h2 id="col-later" className="font-display text-2xl font-semibold tracking-[-0.01em]">Upcoming pre-orders</h2>
+        <span className="tabular text-base font-bold text-bean">{list.length}</span>
+        <ChevronDown className={`size-5 self-center text-bean transition-transform duration-200 ${open ? 'rotate-180' : ''}`} aria-hidden="true" />
+      </button>
+      {open && (
+        <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+          {list.map((o) => (
+            <li key={o.id} className={`${CARD} p-4`}>
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="inline-flex items-center gap-1.5 text-sm font-bold text-teal-deep">
+                    <CalendarClock className="size-4" aria-hidden="true" /> {readyText(o.ready_at)}
+                  </p>
+                  <p className="mt-1 text-sm font-bold">{o.customer_name ?? 'Website order'} <span className="font-normal text-bean">· {receiptNo(o.sale_no)}</span></p>
+                </div>
+                <div className="flex flex-col items-end gap-1.5">
+                  <TypeTag type={o.order_type} />
+                  <span className="tabular text-lg font-bold text-teal-deep">{money(o.total)}</span>
+                </div>
+              </div>
+              <ul className="mt-3 space-y-0.5 border-t border-dashed border-parchment pt-2 text-sm">
+                {o.items.map((i, k) => (
+                  <li key={k}><span className="tabular font-extrabold text-teal-deep">{i.qty}×</span> {i.name}</li>
+                ))}
+              </ul>
+              <div className="mt-3">
+                <WebDetails showWhen={false} o={{ mode: o.web_mode, phone: o.web_phone, notes: o.web_notes, address: o.web_address, lat: o.web_lat, lng: o.web_lng }} />
+              </div>
+              <p className={`mt-3 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold ${o.web_payment === 'paid' ? 'bg-leaf/12 text-leaf' : 'bg-honey/10 text-honey'}`}>
+                <Wallet className="size-3.5" aria-hidden="true" /> {o.web_payment === 'paid' ? `Paid · ${METHOD[o.web_method] ?? 'online'}` : `${METHOD[o.web_method] ?? 'Payment'} to verify on the day`}
+              </p>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   )
 }
 
