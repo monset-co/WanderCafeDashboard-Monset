@@ -157,8 +157,8 @@ assert.equal((await one(`select order_status from sales where id = '${o2}'`)).or
 await fails(M, `select record_sale($1::jsonb, 'cash', 0, null, null, null, null, null, 'drive_thru')`, /dine-in, take-out or delivery/, [JSON.stringify([{ product_id: latte, qty: 1 }])]); ok('unknown order type refused')
 const board = (await as(S, 'select order_board() as b'))[0].b
 const mine = board.find((o) => o.id === o1)
-assert.ok(mine && !('total' in mine)); assert.deepEqual(mine.items, [{ name: 'Latte', qty: 1 }]); assert.equal(mine.note, 'no ice')
-ok("staff see the manager's order on the board: items and note, no money")
+assert.equal(Number(mine?.total), 130); assert.deepEqual(mine.items, [{ name: 'Latte', qty: 1 }]); assert.equal(mine.note, 'no ice')
+ok("staff see the manager's order on the board: items, note and total")
 await as(S, `select set_order_status($1, 'completed')`, [o1])
 const done1 = await one(`select order_status, completed_by from sales where id = '${o1}'`)
 assert.deepEqual([done1.order_status, done1.completed_by], ['completed', S]); ok('staff mark it completed, signed by them')
@@ -226,6 +226,37 @@ assert.equal(card?.staff_name, 'Website'); ok('it shows on the order board as fr
 await db.query(`insert into orders (ref, items, total, mode, ready_date, ready_time, name, email, phone) values ('WDO-T2', $1, 13000, 'dine-in', '2031-01-01', '09:00', 'Later', 'l@x.ph', '0917')`, [JSON.stringify([{ code: 'CF04', label: 'Latte', unit: 130, qty: 1 }])])
 const later = (await asWebsite(`select record_web_order('WDO-T2') as id`))[0].id
 assert.ok(!(await as(S, 'select order_board() as b'))[0].b.some((o) => o.id === later)); ok('a pre-order for a later day waits off the board until its day')
+// pre-orders carry what the details sheet shows; the receipt and amount only for managers
+await db.query(`update orders set proof_path = 'WDO-T2.jpg' where ref = 'WDO-T2'`)
+const up = async (uid) => (await as(uid, 'select upcoming_web_orders() as u'))[0].u.find((o) => o.id === later)
+assert.deepEqual([(await up(M)).web_proof, (await up(M)).web_total, (await up(S)).web_proof, (await up(S)).web_total], ['WDO-T2.jpg', 13000, null, null]); ok('managers can open a pre-order\'s receipt; staff cannot')
+
+// the new-order alert
+const alerts = async (uid = S) => (await as(uid, 'select new_web_orders() as a'))[0].a
+let al = await alerts()
+assert.deepEqual(al.map((o) => o.id).sort(), [sid, later].sort()); assert.equal(Number(al.find((o) => o.id === sid).item_count), 2); ok('new website orders alert, later pre-orders included')
+await db.exec(sql)
+assert.equal((await alerts()).length, 2); ok('running schema.sql again does not silence unseen orders')
+await fails(X, 'select new_web_orders()', /Not authorized/); await fails(X, `select ack_web_orders(array[$1]::uuid[])`, /Not authorized/, [sid]); ok('inactive users get no order alerts')
+assert.equal(card.web_seen, false)
+await as(S, `select ack_web_orders(array[$1]::uuid[])`, [sid]); await as(M, `select ack_web_orders(array[$1]::uuid[])`, [sid])
+const seenCard = (await as(M, 'select order_board() as b'))[0].b.find((o) => o.id === sid)
+assert.deepEqual([seenCard.web_seen, seenCard.web_seen_by], [true, 'Sam Staff']); assert.deepEqual((await alerts(M)).map((o) => o.id), [later]); ok('Got it clears the alert for everyone; the first person is kept')
+await db.query(`update sales set order_status = 'completed', completed_at = now() where id = $1`, [later])
+assert.equal((await alerts()).length, 0)
+await db.query(`update sales set order_status = 'preparing', completed_at = null where id = $1`, [later])
+assert.equal((await alerts()).length, 1)
+await as(M, `select void_sale($1, 'test')`, [later])
+assert.equal((await alerts()).length, 0); ok('finished and voided orders stop alerting')
+// the migration on a project from before it: old orders count as seen, and it can run twice
+const mig = readFileSync(new URL('migrations/20261222000000_order_alerts.sql', import.meta.url), 'utf8')
+await db.exec('begin; alter table orders drop column seen_at, drop column seen_by;')
+await db.exec(mig)
+assert.equal((await db.query('select 1 from orders where sale_id is not null and seen_at is null')).rows.length, 0)
+await db.exec('update orders set seen_at = null'); await db.exec(mig)
+assert.ok((await db.query('select 1 from orders where seen_at is null')).rows.length); ok('the migration marks only pre-existing orders as seen')
+await db.exec('rollback')
+
 await db.query(`insert into orders (ref, items, total, mode, ready_date, ready_time, name, email, phone) values ('WDO-T3', $1, 100, 'pickup', $2, '10:00', 'Nobody', 'n@x.ph', '0917')`, [JSON.stringify([{ code: 'ZZ98', label: 'Ghost', qty: 1 }]), todayPH])
 await assert.rejects(asWebsite(`select record_web_order('WDO-T3')`), /no items the POS knows/); ok('an order with nothing the POS knows is refused loudly (PayMongo retries)')
 

@@ -48,6 +48,8 @@ self.addEventListener('push', (e) => {
       badge: '/icons/icon-192.png',
       tag: m.tag,
       renotify: Boolean(m.tag),
+      // New website orders stay on screen until tapped and buzz longer (where the device supports it).
+      ...(m.urgent && { requireInteraction: true, vibrate: [400, 150, 400, 150, 800] }),
       data: { url: m.url || '/' },
     }),
   )

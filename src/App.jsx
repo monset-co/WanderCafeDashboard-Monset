@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, NavLink, Route, Routes, useLocation } from 're
 import { MotionConfig, motion } from 'motion/react'
 import { BarChart3, BedDouble, Boxes, CalendarClock, ChefHat, LayoutDashboard, LogOut, Megaphone, ReceiptText, ShoppingBag, UsersRound } from 'lucide-react'
 import { DeviceButtons } from './components/DeviceButtons.jsx'
+import { OrderAlert, useNewOrders } from './components/OrderAlert.jsx'
 import { UpdatesCtx, useUpdates } from './lib/updates.js'
 import { configured } from './lib/supabase.js'
 import { AuthProvider, ROLE_LABEL, useAuth } from './auth.jsx'
@@ -62,10 +63,12 @@ function Shell() {
   const { profile, session, isManager, isAdmin, signOut } = useAuth()
   const updates = useUpdates(session.user.id)
   const { unread } = updates
+  const alerts = useNewOrders()
   const { pathname } = useLocation()
   const nav = NAV.filter((n) => n[3].includes(profile.role))
   return (
     <UpdatesCtx.Provider value={updates}>
+    <OrderAlert {...alerts} />
     <div className="min-h-dvh lg:grid lg:grid-cols-[4.75rem_minmax(0,1fr)] xl:grid-cols-[14.5rem_minmax(0,1fr)]">
       <aside className="sticky top-0 z-30 flex h-14 items-center gap-2 bg-roast px-3 text-paper lg:h-dvh lg:flex-col lg:items-stretch lg:gap-0 lg:px-3 lg:py-5">
         <div className="flex shrink-0 items-center gap-2.5 lg:mb-8 lg:justify-center xl:justify-start xl:px-2">
@@ -83,6 +86,9 @@ function Shell() {
                   {isActive && <motion.span layoutId="nav-brush" className="brush absolute inset-x-0 inset-y-0.5" transition={{ type: 'spring', duration: 0.35, bounce: 0 }} />}
                   <Icon className={`relative size-[1.15rem] shrink-0 transition-colors duration-150 ${isActive ? 'text-roast' : 'text-foam group-hover:text-paper'}`} aria-hidden="true" />
                   <span aria-hidden="true" className={`relative hidden transition-colors duration-150 xl:inline ${isActive ? 'text-roast' : 'text-foam group-hover:text-paper'}`}>{label}</span>
+                  {to === '/orders' && alerts.orders.length > 0 && (
+                    <span className="tabular absolute top-1 right-1 grid min-w-4.5 place-items-center rounded-full bg-tomato px-1 text-[0.65rem] leading-4.5 font-extrabold text-paper xl:static xl:ml-auto" aria-label={`${alerts.orders.length} new`}>{alerts.orders.length}</span>
+                  )}
                   {to === '/updates' && unread.length > 0 && (
                     <span className="tabular absolute top-1 right-1 grid min-w-4.5 place-items-center rounded-full bg-tiffany px-1 text-[0.65rem] leading-4.5 font-extrabold text-roast xl:static xl:ml-auto" aria-label={`${unread.length} new`}>{unread.length}</span>
                   )}
