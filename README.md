@@ -66,7 +66,7 @@ Adding logins and resetting passwords need the server function, so they only wor
 ### Push notifications (once)
 
 1. `npm run vapid` prints a key pair.
-2. Build variable: `VITE_VAPID_PUBLIC_KEY` = the public key. Worker variables: `VAPID_PUBLIC_KEY` (same) and `VAPID_PRIVATE_KEY` (**secret**). Optional: `VAPID_SUBJECT` = `mailto:` the owner's email.
+2. Put the public key in `wrangler.jsonc` as `VAPID_PUBLIC_KEY`; the app and the Worker both read it from there. Add `VAPID_PRIVATE_KEY` to the Worker as a **secret**. Optional: `VAPID_SUBJECT` in `wrangler.jsonc` = `mailto:` the owner's email.
 3. Redeploy. Each person taps **Turn on notifications** on each device (iPhone/iPad: install first via Share › Add to Home Screen, then turn them on from the installed app). A test notification arrives straight away.
 4. Website pre-orders: add the `orders` webhook in [integrations/website/README.md](integrations/website/README.md) › Setup, step 3.
 

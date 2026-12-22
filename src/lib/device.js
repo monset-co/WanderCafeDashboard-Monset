@@ -2,7 +2,7 @@
 import { useSyncExternalStore } from 'react'
 import { serverApi, supabase } from './supabase.js'
 
-const VAPID = import.meta.env.VITE_VAPID_PUBLIC_KEY
+const VAPID = __VAPID_PUBLIC_KEY__ // from wrangler.jsonc, put in by vite.config.js
 const ua = navigator.userAgent
 export const isIOS = /iphone|ipad|ipod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
 const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true
@@ -56,7 +56,7 @@ const key = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') 
 // Returns an error message, or null when it worked.
 export async function enablePush() {
   if (!state.pushSupported) return isIOS && !state.installed ? 'On iPhone and iPad, install the app first (Share › Add to Home Screen), then open it from the home screen and turn notifications on there.' : 'This browser can’t receive notifications.'
-  if (!state.pushReady) return 'Notifications aren’t set up on the server yet (VITE_VAPID_PUBLIC_KEY is missing). Ask whoever set up the dashboard.'
+  if (!state.pushReady) return 'Notifications aren’t set up on the server yet (VAPID_PUBLIC_KEY is missing from wrangler.jsonc). Ask whoever set up the dashboard.'
   const permission = await Notification.requestPermission()
   set({ permission })
   if (permission !== 'granted') return permission === 'denied' ? 'Notifications are blocked for this site. Allow them in the browser’s site settings, then try again.' : 'Notifications weren’t allowed.'
